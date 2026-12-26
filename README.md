@@ -8,52 +8,50 @@
 
 ## Features
 
-* Runs standard UF2 files built by the pico-sdk without modification (if the app does not itself write to flash)
-* Can load binaries compiled with pico-sdk's `no-flash` flag into RAM and execute them without erasing the currently flashed app.
+* On Pico 1 and Pico 2 W, an OS can declare its internal storage in the UF2. The SD menu saves that volume before a switch and verifies the copy before erasing flash.
+* Other compatible UF2 applications can be installed from the same menu with a data-loss warning.
+* F4 on the menu updates the BIOS on machines with the compatible recovery loader.
 * USB Mass Storage support for accessing the SD card from a PC.
 
 ## Compilation
-Clone the source code and initialize the submodules.
+Set PICO_SDK_PATH to Pico SDK 2.2.0 with TinyUSB. Use GNU Arm 14.2,
+CMake, Ninja and picotool 2.2.0. Choose pico or pico2_w. Build in a
+separate directory for each board.
 
-```bash
-git clone https://github.com/pelrun/uf2loader.git
-cd uf2loader
-git submodule update --init --recursive
-```
+    cmake -S . -B build-pico -G Ninja -DPICO_BOARD=pico
+    cmake --build build-pico --target ui stage3
 
-Build the bootloader.
-
-```bash
-PICO_SDK_PATH=/path/to/pico-sdk cmake -DPICO_BOARD=pico -B build -S .
-cd build
-make -j8
-```
-
-The compiled binaries will be placed in the `output/` folder.
+The output directory contains the SD menu and resident as separate files.
+Use the menu file in the table below to update the SD.
 
 ## Installation
 
-Copy `BOOT2040.UF2` (for Pico/Pico W) or `BOOT2350.UF2` (for Pico 2/2W) to the root of the Picocalc SD card. This is the menu UI and is loaded by the bootloader when needed.
+For a machine with this fork’s recovery-aware resident, updating the menu only requires the matching SD file. Back up the entire flash before a first installation of the resident. Save important files before switching from an undeclared OS. Use the files from **one** matching build on each machine.
 
-Create `pico1-apps` (for Pico/Pico W) or `pico2-apps` (for Pico 2/2W) folders on the SD card and copy any UF2 files you want to use to them.
+| Board | Root menu | OS directory |
+| --- | --- | --- |
+| Pico 1 | `BOOT2040.UF2` | `pico1-apps` |
+| Pico 2 W | `BOOT2350.UF2` | `pico2-apps` |
 
-Pico 1 and Pico 2 files can coexist on the SD card simultaneously.
-
-Flash `bootloader_pico.uf2` (for Pico/Pico W) or `bootloader_pico2.uf2` (Pico 2/2W) to your Pico using BOOTSEL mode or Picotool.
+Copy a compatible UF2 into the OS directory. You can rename it or replace it with a newer release. Use the same SD with each Pico and allow space for two copies of each volume.
 
 # Usage
 
-If an application is already present in flash, by default it will be started immediately on power-on.
+An OS can request the menu once with bl_stage3_command(BOOT_SD, 0). Save and sync storage before requesting the restart. Leave the matching card inserted. A normal restart then boots the installed OS.
 
-Hold Up, F1 or F5 during power-on to launch the loader menu.
+Power on normally, with or without the SD, to start the installed OS. Hold F1 at power-on with the SD inserted for the menu. Use Up and Down to choose an entry. **Installed** shows the version running from flash. **SD version** shows the build in the selected file. **Unknown** means the version could not be determined. **Run** starts the current OS. The bracketed entry does this directly. A UF2 with the same declaration is checked first.
 
-If an application is present, the first item in the menu (in [square brackets]) will launch it. If the application has the appropriate Binary Information block then the name of the application will be shown here.
+When the menu shows **Review**, press Enter to inspect a switch. Check both names. The entire declared internal volume of the outgoing OS is copied to the SD. Only data already written to that volume can travel with it. An empty volume belongs to the incoming OS. Press Esc if that is unexpected. Otherwise press Enter again to switch. After 30 seconds the menu returns without starting the switch.
 
-Hold Down or F3 during power-on to put the Pico into BOOTSEL mode.
+If the current or incoming OS has no declaration, the warning requires **F2**. A recognized outgoing volume is still saved. Copy data from an undeclared OS yourself before leaving it. A switch may overwrite internal storage.
 
-If the menu cannot be loaded for any reason (no SD card, BOOTnnnn.UF2 not found, aliens etc) then the device will fall into BOOTSEL mode.
+Keep power and the SD connected until the restart. **Check copy** compares the new SD copy with internal storage. **Check resume** checks the saved volume against the switch record before the first erase. A restore also checks the incoming copy again after confirmation.
 
-On the RP2350 only, UF2 files can also be written to the Pico in BOOTSEL mode or via Picotool as normal and will automatically be placed in the app partition.
+If interrupted, return with the same card. The menu selects the matching UF2 after verifying its contents. Press Enter to review and use the indicated key to resume. Esc or a timeout leaves the switch unfinished. If the file is missing or different, put the original build back. Keep the entire `UF2Loader` folder with its journal and backups. If verification fails, preserve a copy of the SD before investigating.
+
+Only this SD menu protects internal data during a switch. Older menus, direct USB programming and Picotool bypass the backup. Hold F3 for BOOTSEL. F1 without a readable SD menu also enters BOOTSEL. Entering this mode alone does not erase the flash.
+
+F4 checks `UF2Loader/STM32/UPDATE.PCR` and asks for confirmation before updating the BIOS that controls the keyboard and power. Disconnect USB data first.
 
 To use the USB Mass Storage mode, connect the PC to the pico's micro-usb port *after* the UI has been entered. Eject or unplug the usb cable to resume using the menu.
 If the Pico is connected to the PC before turning on PicoCalc, the Pico will power up before the keyboard is available and things will get confused. Unplug and power-cycle the PicoCalc, enter the menu, then connect USB.
@@ -63,7 +61,7 @@ On the RP2040, the top 16k of flash is occupied and must not be overwritten by t
 
 As the RP2040 does not have a mechanism for write protecting flash regions, the application has to manually avoid flashing this area, and so the bootloader stores some information in the application vector table for use by the developer to know how much free flash space is available in place of the `PICO_FLASH_SIZE_BYTES` macro.
 
-If the magic number (`0xe98cc638`) is present at `XIP_BASE+0x110`, then the word at `XIP_BASE+0x114` is the size of the safe flash area. The application is free to erase or reflash any addresses below this without affecting the bootloader.
+If the magic number (`0xe98cc638`) is present at `XIP_BASE+0x110`, then the word at `XIP_BASE+0x114` is the size of the safe flash area. For automatic backup, reserve one extra 256-byte page immediately after the executable and before the volume. See [the declaration format](PCVOL1.md).
 
 On the RP2350, a flash partition is used, and the application can't directly overwrite (or even see) the bootloader in the normal case (please use RP2350's `rom_flash_op` instead of the old `flash_range_erase/flash_range_program` apis, which do not care about the partition table.) The application can get the size of the partition via the bootrom API. (see `bl_app_partition_get_info()` in proginfo.c for an implementation.)
 

@@ -18,7 +18,7 @@
  *  - UI Initialization: Sets up the display, input handling, and mounts the SD card filesystem.
  *  - Directory Navigation: Allows navigation through directories and files using arrow keys.
  *  - File Selection: Invokes a callback when a file is selected.
- *  - Status Messages: Displays temporary status messages at the bottom of the UI.
+ *  - Status Messages: Displays switch results and shortcuts at the bottom of the UI.
  */
 
 #include <stdio.h>
@@ -33,9 +33,12 @@
 
 #include "ff.h"
 
-#include "proginfo.h"
-
 #include "ui.h"
+#include "swap.h"
+#if ENABLE_STM32_UPDATE
+#include "controller/update.h"
+static bool recovery;
+#endif
 
 #if ENABLE_USB
 #include "usb_msc.h"
@@ -70,10 +73,10 @@ enum entry_type_e
 typedef struct
 {
   char name[256];
-  int type;
+  os_details_t details;
+  uint8_t type;
+  uint8_t hint;
   off_t file_size;  // Size of the file in bytes
-  uint16_t x;
-  uint16_t y;
 } dir_entry_t;
 
 // UI Layout Constants for file display
@@ -83,7 +86,16 @@ typedef struct
 #define FILE_SIZE_AREA_WIDTH 60
 #define CHAR_WIDTH 8
 #define FILE_NAME_VISIBLE_CHARS (FILE_NAME_AREA_WIDTH / CHAR_WIDTH)
+#define DESCRIPTION_X (FILE_NAME_X + 14 * CHAR_WIDTH)
+#define SHORT_NAME_CHARS ((DESCRIPTION_X - FILE_NAME_X) / CHAR_WIDTH - 1)
+#define LIST_Y (UI_Y + HEADER_TITLE_HEIGHT + PATH_HEADER_HEIGHT)
+#define STARTUP_HINT_Y 268
+#define ROW_HEIGHT (FONT_HEIGHT + ENTRY_PADDING)
 #define SCROLL_DELAY_MS 300
+_Static_assert(DESCRIPTION_X + (sizeof(((os_details_t *)0)->description) - 1) * CHAR_WIDTH <= FILE_SIZE_X,
+               "OS description must fit before the file size");
+_Static_assert(LIST_Y + ITEMS_PER_PAGE * ROW_HEIGHT + 4 + FONT_HEIGHT <= STARTUP_HINT_Y,
+               "Leave space for the version and startup hint");
 
 #if PICO_RP2040
 #define FW_PATH "/pico1-apps"
@@ -100,6 +112,13 @@ static uint8_t page_index = 0;
 static uint8_t last_page_index = 0;
 static uint8_t update_required = 0;
 static char status_message[256] = "";                     // Status message
+static char resume_hint[UI_WIDTH / 8];
+static menu_info_t menu_info;
+static bool menu_ready;
+static int pending_index;
+static bool same_name;
+static enum { STATUS_NORMAL, CANCELLED, STATUS_ERROR } status_kind;
+static uint32_t cancelled_at;
 static final_selection_callback_t final_callback = NULL;  // Callback for file selection
 static uint32_t last_scrolling = 0;                       // for text scrolling in selected entry
 // Forward declarations
@@ -133,7 +152,7 @@ static void format_file_size(off_t size, int type, char *buf, size_t buf_size)
 {
   if (type == ENTRY_IS_LAST_APP)
   {
-    snprintf(buf, buf_size, "");
+    if (buf_size) buf[0] = 0;
   }
   else if (type == ENTRY_IS_DIR)
   {
@@ -155,23 +174,15 @@ static void format_file_size(off_t size, int type, char *buf, size_t buf_size)
 static void set_default_entry()
 {
   entry_count = 0;
-
-  const char *filename = pr_binary_info_program_name();
-
-  if (!filename)
-  {
-    filename = bl_proginfo_filename();
-  }
-
-  if (!filename)
-  {
-    filename = "Current App";
-  }
-
-  snprintf(entries[entry_count].name, sizeof(entries[entry_count].name), "[%s]", filename);
-
-  entries[entry_count].type = ENTRY_IS_LAST_APP;
-  entries[entry_count].file_size = 0;
+  if (!os_bootable()) return;
+  if (menu_info.current[0])
+    snprintf(entries[0].name, sizeof entries[0].name, "[Run %s]", menu_info.current);
+  else strcpy(entries[0].name, "[Current OS]");
+  entries[0].type = ENTRY_IS_LAST_APP;
+  entries[0].file_size = 0;
+  entries[0].details = menu_info.installed;
+  entries[0].details.description[0] = 0;
+  entry_count = 1;
 }
 
 /**
@@ -180,18 +191,16 @@ static void set_default_entry()
  */
 static void get_scrolling_text(const char *text, char *out, size_t out_size, int visible_chars)
 {
-  char scroll_buffer[512];
-  snprintf(scroll_buffer, sizeof(scroll_buffer), "%s   %s", text, text);
-
-  int scroll_len = strlen(text) + 3;
-  uint32_t time_ms = (time_us_64() / 1000) - last_scrolling;
+  int len = strlen(text);
+  int scroll_len = len + 3;
+  uint32_t time_ms = ui_millis() - last_scrolling;
   int offset = (time_ms / SCROLL_DELAY_MS) % scroll_len;
 
   int i;
-  for (i = 0; i < visible_chars && i < out_size - 1; i++)
+  for (i = 0; i < visible_chars && (size_t)i + 1 < out_size; i++)
   {
     int idx = (offset + i) % scroll_len;
-    out[i] = scroll_buffer[idx];
+    out[i] = idx < len ? text[idx] : ' ';
   }
   out[i] = '\0';
 }
@@ -204,21 +213,71 @@ bool has_suffix(const char *filename, const char *suffix)
   return strcasecmp(filename + len_filename - len_suffix, suffix) == 0;
 }
 
+/* Query the journal only on mount. Keep the guidance separate from the
+ * status line so an error or cancellation cannot hide the expected file. */
+static void read_resume_hint(void)
+{
+  resume_hint[0]=0;
+  menu_ready=false;
+  memset(&menu_info,0,sizeof menu_info);
+#if ENABLE_USB
+  if (usb_msc_is_mounted() || tud_mounted()) return;
+#endif
+  const char *hint=os_menu_info(&menu_info);
+  if (hint) strlcpy(resume_hint,hint,sizeof resume_hint);
+  else menu_ready=true;
+}
+
+/* Look for the recorded filename first, then an exact renamed copy. Size
+ * only filters candidates; a full read must validate the interrupted image.
+ * The installer repeats all checks on Enter. Nothing boots on selection. */
+static void identify_entries(const char *path)
+{
+  if (!menu_ready) return;
+  bool pending=menu_info.wanted[0];
+  if (pending) strlcpy(resume_hint,menu_info.wanted,sizeof resume_hint);
+  for (int pass=0; pass<=(int)pending; pass++) {
+    for (int i=0; i<entry_count; i++) {
+      dir_entry_t *entry=&entries[i];
+      if (entry->type!=ENTRY_IS_FILE) continue;
+      if (pending) {
+        bool renamed=strcasecmp(entry->name,menu_info.wanted)!=0;
+        if (renamed!=pass) continue;
+        if (!renamed) same_name=true;
+        if (entry->file_size!=menu_info.wanted_bytes &&
+            !(MODEL==2 && entry->file_size==menu_info.wanted_bytes+512)) continue;
+      }
+      char file[512];
+      int n=snprintf(file,sizeof file,"%s/%s",path,entry->name);
+      if (n<0 || (size_t)n>=sizeof file) continue;
+      if (!pending) entry->hint=os_file_hint(file,&entry->details);
+      else if (os_matches_pending(file)) {
+        entry->hint=os_file_hint(file,&entry->details);
+        selected_index=last_selected_index=pending_index=i;
+        snprintf(resume_hint,sizeof resume_hint,"Verified: %.24s",entry->name);
+        return;
+      }
+    }
+  }
+}
+
 // Load directory entries into the global entries array
 static void load_directory(const char *path)
 {
   DIR dir;
   FILINFO fno;
 
+  last_selected_index = selected_index = 0;
+  pending_index=-1;
+  same_name=false;
+  update_required=1;
+  set_default_entry();
   FRESULT res = f_opendir(&dir, path);
   if (res != FR_OK)
   {
-    entry_count = 0;
+    identify_entries(path);
     return;
   }
-  set_default_entry();
-
-  entry_count = 1;
   while ((f_readdir(&dir, &fno)) == FR_OK && entry_count < MAX_ENTRIES)
   {
     if (fno.fname[0] == 0) break;                                // end of dir
@@ -227,10 +286,8 @@ static void load_directory(const char *path)
     if (has_suffix(fno.fname, ".uf2") == false) continue;        // hide non uf2 files
 
     strlcpy(entries[entry_count].name, fno.fname, sizeof(entries[entry_count].name));
-
-    // Build full path for stat
-    char full_path[512];
-    snprintf(full_path, sizeof(full_path), "%s/%s", path, fno.fname);
+    entries[entry_count].details=(os_details_t){0};
+    entries[entry_count].hint=UF2_CHECK;
 
     // Determine if the entry is a directory and get file size
     entries[entry_count].type = (fno.fattrib & AM_DIR) ? ENTRY_IS_DIR : ENTRY_IS_FILE;
@@ -238,14 +295,18 @@ static void load_directory(const char *path)
     entry_count++;
   }
   f_closedir(&dir);
-  selected_index = 0;
+  identify_entries(path);
 }
 
 // Draw the title header
 static void ui_draw_title(void)
 {
   draw_rect_spi(UI_X, UI_Y, UI_X + UI_WIDTH - 1, UI_Y + HEADER_TITLE_HEIGHT, BLACK);
-  draw_text(UI_X + 2, UI_Y + 2, "PicoCalc UF2 Loader " PICO_PROGRAM_VERSION_STRING, WHITE, BLACK);
+  const char *title="PicoCalc  Boot menu";
+  if (sd_insert_state && menu_info.wanted[0])
+    title=pending_index>=0 ? "OS switch interrupted" :
+          same_name ? "Different UF2. Need original" : "Original UF2 missing";
+  draw_text(UI_X + 2, UI_Y + 2, title, WHITE, BLACK);
 }
 
 static void ui_draw_empty_tip()
@@ -255,96 +316,94 @@ static void ui_draw_empty_tip()
   draw_rect_spi(UI_X, y_start, UI_X + UI_WIDTH - 1, UI_Y + UI_HEIGHT - STATUS_BAR_HEIGHT - 1,
                 COLOR_BG);
 
-  // draw_rect_spi(UI_X, UI_Y + HEADER_TITLE_HEIGHT+1, UI_X + UI_WIDTH - 1, UI_Y + UI_HEIGHT - 2,
-  // COLOR_BG);
-
   draw_text(UI_X + 2, y + 2, "No .uf2 files in folder", COLOR_FG, COLOR_BG);
-  draw_text(UI_X + 2, y + 12 + 2, "Please copy .uf2 files to the", COLOR_FG, COLOR_BG);
+  draw_text(UI_X + 2, y + 12 + 2, menu_info.wanted[0] ?
+            "Copy the original UF2 to the" : "Please copy .uf2 files to the", COLOR_FG, COLOR_BG);
   draw_text(UI_X + 2, y + 24 + 2, FW_PATH " folder", COLOR_FG, COLOR_BG);
-
-  set_default_entry();
-  // Draw the entry using the helper function
-  ui_draw_directory_entry(0);
 }
 
 // Draw the current path header
 void text_directory_ui_update_path(void)
 {
-  char path_header[300];
+  char path_header[UI_WIDTH / 8];
+  bool arrows=sd_insert_state && !resume_hint[0] && entry_count>1;
+#if ENABLE_STM32_UPDATE
+  arrows=arrows && !recovery;
+#endif
+  int color = COLOR_FG;
   if (!sd_insert_state)
   {
     snprintf(path_header, sizeof(path_header), "SD card not found");
   }
+  else if (resume_hint[0])
+  {
+    strlcpy(path_header, resume_hint, sizeof(path_header));
+    color = YELLOW;
+  }
   else
   {
-    snprintf(path_header, sizeof(path_header), "Path: SD%s", current_path);
+    snprintf(path_header, sizeof(path_header), "Path: SD%.*s", arrows?18:26, current_path);
   }
   int y = UI_Y + HEADER_TITLE_HEIGHT;
   draw_rect_spi(UI_X, y, UI_X + UI_WIDTH - 1, y + PATH_HEADER_HEIGHT - 1, COLOR_BG);
-  draw_text(UI_X + 2, y + 2, path_header, COLOR_FG, COLOR_BG);
+  draw_text(UI_X + 2, y + 2, path_header, color, COLOR_BG);
+  if (arrows) draw_text(UI_X + UI_WIDTH - 60, y + 2, "Up/Down", COLOR_FG, COLOR_BG);
   draw_line_spi(UI_X, y + PATH_HEADER_HEIGHT - 2, UI_X + UI_WIDTH - 1, y + PATH_HEADER_HEIGHT - 2,
                 COLOR_FG);
 }
 
-/**
- * Draw a single directory entry
- *
- * @param entry_idx Index of the entry in the entries array
- * @param posY Vertical position to draw the entry
- * @param font_height Height of the font
- * @param is_selected Whether this entry is currently selected
- */
-static void ui_draw_directory_entry(int entry_idx)
+/* Shorten only the filename when the OS supplies a description. Long
+ * names still scroll on selection, without moving the other columns. */
+static int name_columns(const dir_entry_t *entry)
 {
-  int y_start = UI_Y + HEADER_TITLE_HEIGHT + PATH_HEADER_HEIGHT;
-  int posY = y_start + (entry_idx % ITEMS_PER_PAGE) * (FONT_HEIGHT + ENTRY_PADDING);
-  int is_selected = (entry_idx == selected_index);
-  entries[entry_idx].x = FILE_NAME_X;
-  entries[entry_idx].y = posY;
-  // Highlight background for selected item
-  if (is_selected)
-  {
-    draw_rect_spi(UI_X, posY - 1, UI_X + UI_WIDTH - 1, posY + FONT_HEIGHT, COLOR_HIGHLIGHT);
+  return entry->details.description[0] ? SHORT_NAME_CHARS : FILE_NAME_VISIBLE_CHARS;
+}
+
+static int entry_y(int index)
+{
+  return LIST_Y + (index % ITEMS_PER_PAGE) * ROW_HEIGHT;
+}
+
+static void ui_draw_directory_entry(int index)
+{
+  const dir_entry_t *entry = &entries[index];
+  int y = entry_y(index);
+  bool selected = index == selected_index && (!menu_info.wanted[0] || pending_index >= 0);
+  int fg = selected ? COLOR_BG : menu_info.wanted[0] ? GRAY : COLOR_FG;
+  int bg = selected ? COLOR_HIGHLIGHT : COLOR_BG;
+  if (selected) draw_rect_spi(UI_X, y - 1, UI_X + UI_WIDTH - 1, y + FONT_HEIGHT, bg);
+
+  char name[sizeof entry->name + 1], visible[FILE_NAME_VISIBLE_CHARS + 1], size[20];
+  snprintf(name, sizeof name, "%s%s", entry->name, entry->type == ENTRY_IS_DIR ? "/" : "");
+  int width = name_columns(entry);
+  if (strlen(name) <= (size_t)width) strcpy(visible, name);
+  else if (selected) get_scrolling_text(name, visible, sizeof visible, width);
+  else {
+    memcpy(visible, name, width - 3);
+    strcpy(visible + width - 3, "...");
   }
+  format_file_size(entry->file_size, entry->type, size, sizeof size);
+  draw_text(FILE_NAME_X, y, visible, fg, bg);
+  if (entry->details.description[0])
+    draw_text(DESCRIPTION_X, y, entry->details.description, fg, bg);
+  draw_text(FILE_SIZE_X, y, size, fg, bg);
+}
 
-  // Prepare filename with directory indicator
-  char full_file_name[300];
-  snprintf(full_file_name, sizeof(full_file_name), "%s%s", entries[entry_idx].name,
-           (entries[entry_idx].type == ENTRY_IS_DIR) ? "/" : "");
-
-  // Prepare display text with scrolling for selected items
-  char display_buffer[300];
-  if (is_selected && strlen(full_file_name) > FILE_NAME_VISIBLE_CHARS)
-  {
-    // Use scrolling text for selected long filenames
-    get_scrolling_text(full_file_name, display_buffer, sizeof(display_buffer),
-                       FILE_NAME_VISIBLE_CHARS);
-  }
-  else
-  {
-    // For non-selected or short filenames
-    if (strlen(full_file_name) > FILE_NAME_VISIBLE_CHARS)
-    {
-      // Truncate with ellipsis
-      strlcpy(display_buffer, full_file_name, FILE_NAME_VISIBLE_CHARS - 3);
-      strcat(display_buffer, "...");
-    }
-    else
-    {
-      strlcpy(display_buffer, full_file_name, sizeof(display_buffer));
-    }
-  }
-
-  // Format and display file size
-  char size_buffer[20];
-  format_file_size(entries[entry_idx].file_size, entries[entry_idx].type, size_buffer,
-                   sizeof(size_buffer));
-
-  // Draw filename and file size
-  draw_text(FILE_NAME_X, posY, display_buffer, is_selected ? COLOR_BG : COLOR_FG,
-            is_selected ? COLOR_HIGHLIGHT : COLOR_BG);
-  draw_text(FILE_SIZE_X, posY, size_buffer, is_selected ? COLOR_BG : COLOR_FG,
-            is_selected ? COLOR_HIGHLIGHT : COLOR_BG);
+/* Metadata is cached at mount. Moving the highlight never opens an UF2.
+ * Run uses the verified in-flash declaration, independent of SD filenames. */
+static void ui_draw_version(void)
+{
+  int rows = entry_count - page_index;
+  if (rows > ITEMS_PER_PAGE) rows = ITEMS_PER_PAGE;
+  int y = LIST_Y + rows * ROW_HEIGHT + 4;
+  draw_rect_spi(UI_X, y, UI_X + UI_WIDTH - 1, y + FONT_HEIGHT - 1, COLOR_BG);
+  if (menu_info.wanted[0] && pending_index < 0) return;
+  const dir_entry_t *entry = &entries[selected_index];
+  if (entry->type == ENTRY_IS_DIR) return;
+  bool installed = entry->type == ENTRY_IS_LAST_APP;
+  const char *release = entry->details.release;
+  draw_text(FILE_NAME_X, y, installed ? "Installed" : "SD version", CYAN, COLOR_BG);
+  draw_text(DESCRIPTION_X, y, *release ? release : "Unknown", COLOR_FG, COLOR_BG);
 }
 
 /**
@@ -356,7 +415,7 @@ static void ui_update_selected_entry()
 {
   if (last_selected_index != selected_index)
   {
-    uint16_t y = entries[last_selected_index % ITEMS_PER_PAGE].y;
+    int y = entry_y(last_selected_index);
     draw_rect_spi(UI_X, y - 1, UI_X + UI_WIDTH - 1, y + FONT_HEIGHT, COLOR_BG);
     ui_draw_directory_entry(last_selected_index);
     last_selected_index = selected_index;
@@ -367,7 +426,7 @@ static void ui_update_selected_entry()
 static void ui_scroll_selected_entry()
 {
   static uint32_t last_scroll_update = 0;
-  uint32_t current_time = time_us_64() / 1000;
+  uint32_t current_time = ui_millis();
 
   // Update scrolling text periodically
   if (current_time - last_scroll_update > SCROLL_UPDATE_MS)
@@ -376,8 +435,8 @@ static void ui_scroll_selected_entry()
     // Only update the selected entry row if there are entries and a selected item might need
     // scrolling
     if (entry_count > 0 && selected_index >= 0 &&
-        strlen(entries[selected_index].name) + (entries[selected_index].type ? 1 : 0) >
-            FILE_NAME_VISIBLE_CHARS)
+        strlen(entries[selected_index].name) + (entries[selected_index].type == ENTRY_IS_DIR) >
+            (size_t)name_columns(&entries[selected_index]))
     {
       ui_update_selected_entry();
     }
@@ -386,51 +445,55 @@ static void ui_scroll_selected_entry()
 
 static void ui_clear_directory_list(void)
 {
-  if (entry_count < 1) return;
   int y_start = UI_Y + HEADER_TITLE_HEIGHT + PATH_HEADER_HEIGHT;
 
   for (int i = 1; i < entry_count; i++)
   {
-    strlcpy(entries[entry_count].name, "", sizeof(entries[entry_count].name));
-    entries[entry_count].type = 0;
-    entries[entry_count].file_size = 0;
+    entries[i].name[0] = 0;
+    entries[i].type = 0;
+    entries[i].file_size = 0;
   }
 
   draw_rect_spi(UI_X, y_start, UI_X + UI_WIDTH - 1, UI_Y + UI_HEIGHT - STATUS_BAR_HEIGHT - 1,
                 COLOR_BG);
 
-  entry_count = 1;
+  menu_info=(menu_info_t){0};
+  pending_index=-1;
+  set_default_entry();
   last_selected_index = 0;
   selected_index = 0;
-  ui_update_selected_entry();
+  if (entry_count) ui_update_selected_entry();
 }
 
 // Draw the directory list
 static void ui_draw_directory_list(void)
 {
-  if (entry_count <= 0) return;
   page_index = (selected_index / ITEMS_PER_PAGE) * ITEMS_PER_PAGE;
-
-  int y_start = UI_Y + HEADER_TITLE_HEIGHT + PATH_HEADER_HEIGHT;
-
-  if (page_index != last_page_index)
+  if (page_index != last_page_index || update_required)
   {
-    draw_rect_spi(UI_X, y_start, UI_X + UI_WIDTH - 1, UI_Y + UI_HEIGHT - STATUS_BAR_HEIGHT - 1,
-                  COLOR_BG);
+    if (!entry_count || (entry_count == 1 && entries[0].type == ENTRY_IS_LAST_APP))
+      ui_draw_empty_tip();
+    else
+      draw_rect_spi(UI_X, LIST_Y, UI_X + UI_WIDTH - 1, UI_Y + UI_HEIGHT - STATUS_BAR_HEIGHT - 1,
+                    COLOR_BG);
     last_page_index = page_index;
+    last_selected_index = selected_index;
     update_required = 1;
   }
-  last_scrolling = time_us_64() / 1000;
+  if (!entry_count) return;
+  last_scrolling = ui_millis();
   if (update_required)
   {
     for (int i = page_index; i < page_index + ITEMS_PER_PAGE; i++)
     {
       if (i >= entry_count) break;
       // Draw the entry using the helper function
-      ui_draw_directory_entry(i);
+      if (i != selected_index) ui_draw_directory_entry(i);
     }
+    draw_text(UI_X+2,STARTUP_HINT_Y,"Menu: hold F1 on startup with SD",CYAN,BLACK);
   }
   ui_update_selected_entry();
+  ui_draw_version();
   update_required = 0;
 }
 
@@ -450,7 +513,7 @@ void text_directory_ui_update_title()
   // Battery icon
   char buf[8];
   int pcnt = keypad_get_battery();
-  if (pcnt < 0) return;
+  if (pcnt < 0 || pcnt > 100) return;
   int level = pcnt * 13 / 100;
   int pad = 0;
   sprintf(buf, "%d%%", pcnt);
@@ -468,27 +531,42 @@ void text_directory_ui_update_title()
     pad = -8;
   }
 
-  draw_rect_spi(UI_X + UI_WIDTH - 16 - 20 - 5 - 8, y, UI_X + UI_WIDTH, y + HEADER_TITLE_HEIGHT,
+  draw_rect_spi(UI_X + UI_WIDTH - 16 - 20 - 5 - 8, y, UI_X + UI_WIDTH - 1, y + HEADER_TITLE_HEIGHT,
                 COLOR_BG);
   draw_text(UI_X + UI_WIDTH - 16 - 20 - 5 + pad, y + 2, buf, COLOR_FG, COLOR_BG);
-  draw_battery_icon(UI_X + UI_WIDTH - 16, y + 4, level);
+  // The terminal extends 16 pixels from the origin, inclusive.
+  draw_battery_icon(UI_X + UI_WIDTH - 17, y + 4, level);
 }
 
 static void ui_set_default_status()
 {
-  if (entry_count == 0)
+#if ENABLE_STM32_UPDATE
+  if (recovery)
   {
-    text_directory_ui_set_status("Enter to load.");
-    ui_draw_empty_tip();
+    text_directory_ui_set_status("Recovery   F4  BIOS update");
+    return;
   }
-  else
-  {
-    if (sd_insert_state)
-    {
-      text_directory_ui_set_status("Up/Down to select, Enter to load.");
-      // ui_draw_status_bar();
-    }
+#define BIOS_HINT "    F4  BIOS update"
+#else
+#define BIOS_HINT ""
+#endif
+  if (!sd_insert_state) return;
+  if (menu_info.wanted[0] && pending_index<0) {
+    text_directory_ui_set_status("Copy to " FW_PATH ". Reinsert SD.");
+    return;
   }
+  if (!entry_count) {
+    text_directory_ui_set_status(BIOS_HINT);
+    return;
+  }
+  const dir_entry_t *entry=&entries[selected_index];
+  const char *status;
+  if (entry->type==ENTRY_IS_DIR) status="Enter  Open  " BIOS_HINT;
+  else if (entry->type==ENTRY_IS_LAST_APP || entry->hint==UF2_RUN) status="Enter  Run   " BIOS_HINT;
+  else if (pending_index>=0 || entry->hint==UF2_REVIEW) status="Enter  Review" BIOS_HINT;
+  else status="Enter  Check " BIOS_HINT;
+  text_directory_ui_set_status(status);
+#undef BIOS_HINT
 }
 
 // Refresh the entire UI
@@ -505,6 +583,7 @@ void move_selection(int dir)
 {
   last_selected_index = selected_index;
 
+  if (!entry_count || menu_info.wanted[0]) return;
   selected_index = (selected_index + dir) % entry_count;
   if (selected_index < 0)
   {
@@ -512,16 +591,26 @@ void move_selection(int dir)
   }
 
   ui_draw_directory_list();
+  ui_set_default_status();
+}
+
+static bool selected_path(char *out, size_t size)
+{
+  int n = snprintf(out, size, "%s/%s", current_path, entries[selected_index].name);
+  if (n >= 0 && (size_t)n < size) return true;
+  text_directory_ui_set_status("Path too long");
+  return false;
 }
 
 void enter_dir(void)
 {
   char new_path[512];
-  snprintf(new_path, sizeof(new_path), "%s/%s", current_path, entries[selected_index].name);
+  if (!selected_path(new_path, sizeof new_path)) return;
   strlcpy(current_path, new_path, sizeof(current_path));
   load_directory(current_path);
   text_directory_ui_update_path();
   ui_draw_directory_list();
+  ui_set_default_status();
 }
 
 void leave_dir(void)
@@ -534,18 +623,50 @@ void leave_dir(void)
     load_directory(current_path);
     text_directory_ui_update_path();
     ui_draw_directory_list();
+    ui_set_default_status();
   }
 }
+
+#if ENABLE_STM32_UPDATE
+void text_directory_ui_check_controller(void)
+{
+  recovery = controller_in_recovery();
+  if (recovery) text_directory_ui_update_path();
+  ui_set_default_status();
+}
+#endif
 
 // Handle key events for navigation and selection
 void process_key_event()
 {
   int key = keypad_get_key();
+  if ((key > 0 && status_kind != STATUS_NORMAL) ||
+      (status_kind == CANCELLED && ui_millis() - cancelled_at >= 1500u))
+  {
+    ui_set_default_status();
+  }
   if (key <= 0)
   {
     return;
   }
 
+#if ENABLE_STM32_UPDATE
+  if (key == KEY_F4)
+  {
+    const char *result = controller_update();
+    recovery = controller_in_recovery();
+    status_message[0] = 0;
+    update_required = 1;
+    ui_refresh();
+    text_directory_ui_switch_result(result);
+    return;
+  }
+  if (recovery)
+  {
+    ui_set_default_status();
+    return;
+  }
+#endif
   switch (key)
   {
     case KEY_ARROW_UP:
@@ -555,10 +676,13 @@ void process_key_event()
       move_selection(1);
       break;
     case KEY_ENTER:
+      if (menu_info.wanted[0] && pending_index<0) {
+        ui_set_default_status();
+        return;
+      }
       if (entry_count == 0)
       {
-        // directly load app from flash
-        final_callback(NULL);
+        if (os_bootable() && final_callback) final_callback(NULL);
       }
       if (entry_count > 0)
       {
@@ -577,9 +701,7 @@ void process_key_event()
             if (final_callback)
             {
               char final_selected[512];
-              snprintf(final_selected, sizeof(final_selected), "%s/%s", current_path,
-                       entries[selected_index].name);
-              final_callback(final_selected);
+              if (selected_path(final_selected, sizeof final_selected)) final_callback(final_selected);
             }
         }
       }
@@ -599,19 +721,35 @@ void text_directory_ui_set_final_callback(final_selection_callback_t callback)
 }
 
 // Public API: Initialize the UI
-void text_directory_ui_init(void)
+void text_directory_ui_init(const char *selection)
 {
   update_required = 1;
   draw_filled_rect(UI_X, UI_Y, UI_WIDTH, UI_HEIGHT, COLOR_BG);
-  strlcpy(current_path, FW_PATH, sizeof(current_path));
+  if (!selection) strlcpy(current_path, FW_PATH, sizeof(current_path));
+  status_message[0]=0;
+  read_resume_hint();
   load_directory(current_path);
+  if (selection && !menu_info.wanted[0])
+  {
+    const char *leaf = strrchr(selection, '/');
+    leaf = leaf ? leaf + 1 : selection;
+    for (int i = 0; i < entry_count; i++)
+    {
+      if (entries[i].type==ENTRY_IS_FILE && strcmp(entries[i].name, leaf) == 0)
+      {
+        last_selected_index = selected_index = i;
+        break;
+      }
+    }
+  }
   ui_refresh();
-  last_scrolling = time_us_64() / 1000;
+  last_scrolling = ui_millis();
 }
 
 // Public API: Set a status message
 void text_directory_ui_set_status(const char *msg)
 {
+  status_kind = STATUS_NORMAL;
   if (strcmp(status_message, msg) == 0)
   {
     return;
@@ -620,17 +758,32 @@ void text_directory_ui_set_status(const char *msg)
   ui_draw_status_bar();
 }
 
+void text_directory_ui_switch_result(const char *error)
+{
+  bool cancelled = !strcmp(error,SWITCH_CANCELLED) || !strcmp(error,RESUME_REQUIRED);
+  if (cancelled && ui_confirmation_error())
+  {
+    error = ui_confirmation_error();
+    cancelled = false;
+  }
+  text_directory_ui_set_status(error);
+  cancelled |= strcmp(error,"Update cancelled")==0 || strcmp(error,"BIOS updated")==0 ||
+               strcmp(error,"Update timed out")==0;
+  status_kind = cancelled ? CANCELLED : STATUS_ERROR;
+  if (cancelled) cancelled_at = ui_millis();
+}
+
 void ui_bat_update(void)
 {
-  static int next_bat_update = 0;
-  int uptime_ms = time_us_64() / 1000;
+  static uint32_t last_bat_update = 0;
+  uint32_t uptime_ms = ui_millis();
 
-  if (uptime_ms - next_bat_update < 0)
+  if (uptime_ms - last_bat_update < BAT_UPDATE_MS)
   {
     return;
   }
 
-  next_bat_update = uptime_ms + BAT_UPDATE_MS;
+  last_bat_update = uptime_ms;
   text_directory_ui_update_title();
 }
 
@@ -650,9 +803,11 @@ void ui_sd_remount()
     text_directory_ui_set_status("Failed to remount SD card!");
     sleep_ms(2000);
     reboot();
+    return;
   }
 
   // Refresh the directory listing
+  read_resume_hint();
   load_directory(current_path);
   update_required = 1;
 
@@ -663,6 +818,8 @@ void ui_sd_removed()
 {
   fs_deinit();
 
+  // The card may have been removed while the confirmation occupied the screen.
+  ui_draw_title();
   text_directory_ui_set_status("SD card removed.");
 
   text_directory_ui_update_path();
@@ -704,7 +861,7 @@ void ui_usb_mount()
 // Public API: Main event loop for the UI
 void text_directory_ui_run(void)
 {
-  process_key_event();
+  if (sd_card_inserted()) process_key_event();
 
   ui_scroll_selected_entry();
 

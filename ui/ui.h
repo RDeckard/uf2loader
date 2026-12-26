@@ -2,7 +2,7 @@
 #define __UI_H_
 
 // External functions for SD card handling
-extern bool sd_insert_state;
+extern volatile bool sd_insert_state;
 bool sd_card_inserted(void);
 
 bool fs_init(void);

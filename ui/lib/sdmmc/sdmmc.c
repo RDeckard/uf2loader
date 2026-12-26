@@ -92,7 +92,7 @@
 #define CT_SDC 0x0C   /* SD */
 #define CT_BLOCK 0x10 /* Block addressing */
 
-static bool Status = false; /* Disk status */
+static volatile bool Status = false; /* Disk status */
 
 static uint8_t CardType; /* b0:MMC, b1:SDv1, b2:SDv2, b3:Block addressing */
 
@@ -373,69 +373,50 @@ bool MMC_disk_read(uint8_t *buff,     /* Pointer to the data buffer to store rea
                    unsigned int count /* Sector count (1..128) */
 )
 {
-  uint8_t cmd;
-  uint32_t sect = (uint32_t)sector;
-
-  if (!MMC_disk_ready()) return false;
-
-  if (!(CardType & CT_BLOCK)) sect *= 512; /* Convert LBA to byte address if needed */
-
-  if (count > 1)
-  {
-    cmd = CMD18;
-    send_cmd(CMD23, count);
+  uint32_t addr=(uint32_t)sector;
+  if (!count || sector<0 || !MMC_disk_ready()) return false;
+  /* Each sector has its own token and CRC. The former multi-block path
+     consumed only one token and ignored the receive status. */
+  for (unsigned i=0;i<count;i++,addr++,buff+=512) {
+    bool ok=MMC_disk_ready() &&
+            send_cmd(CMD17,(CardType&CT_BLOCK) ? addr : addr*512)==0 &&
+            rcvr_datablock(buff,512);
+    deselect();
+    if (!ok) return false;
   }
-  else
-  {
-    cmd = CMD17;
-  }
-
-  if (send_cmd(cmd, sect) == 0) {
-    rcvr_datablock(buff, count * 512);
-    count = 0;
-  }
-
-  deselect();
-
-  return (count == 0);
+  return MMC_disk_ready();
 }
 
-/*-----------------------------------------------------------------------*/
-/* Write Sector(s)                                                       */
-/*-----------------------------------------------------------------------*/
+void MMC_removed(void) { Status=false; }
 
-bool MMC_disk_write(const uint8_t *buff, /* Pointer to the data to be written */
-                    int sector,          /* Start sector number (LBA) */
-                    unsigned int count   /* Sector count (1..128) */
-)
+bool MMC_cid(uint8_t cid[16])
 {
-  uint32_t sect = (uint32_t)sector;
-
-  if (!MMC_disk_ready()) return false;
-
-  if (!(CardType & CT_BLOCK)) sect *= 512; /* Convert LBA to byte address if needed */
-
-  if (count == 1)
-  {                                  /* Single block write */
-    if ((send_cmd(CMD24, sect) == 0) /* WRITE_BLOCK */
-        && xmit_datablock(buff, 0xFE))
-      count = 0;
-  }
-  else
-  { /* Multiple block write */
-    if (CardType & CT_SDC) send_cmd(ACMD23, count);
-    send_cmd(CMD23, count);
-    if (send_cmd(CMD25, sect) == 0)
-    { /* WRITE_MULTIPLE_BLOCK */
-      _xmit_datablock(buff, 0xFC, count * 512, false);
-      count = 0;
-      // if (!_xmit_datablock(0, 0xFD, 512, false)) /* STOP_TRAN token */
-      //   count = 1;
-    }
-  }
+  bool ok=MMC_disk_ready() && send_cmd(CMD10,0)==0 && rcvr_datablock(cid,16);
   deselect();
+  return ok && MMC_disk_ready();
+}
 
-  return (count == 0);
+bool MMC_sync(void)
+{
+  uint8_t errors=255;
+  bool ok=MMC_disk_ready() && send_cmd(CMD13,0)==0;
+  if (ok) rcvr_mmc(&errors,1);
+  deselect();
+  return ok && !errors && MMC_disk_ready();
+}
+
+bool MMC_disk_write(const uint8_t *buff,int sector,unsigned int count)
+{
+  uint32_t addr=(uint32_t)sector;
+  if (!count || sector<0 || !MMC_disk_ready()) return false;
+  for (unsigned i=0;i<count;i++,addr++,buff+=512) {
+    bool ok=MMC_disk_ready() &&
+            send_cmd(CMD24,(CardType&CT_BLOCK) ? addr : addr*512)==0 &&
+            xmit_datablock(buff,0xfe) && wait_ready();
+    deselect();
+    if (!ok) return false;
+  }
+  return MMC_sync();
 }
 
 /*-----------------------------------------------------------------------*/

@@ -23,6 +23,7 @@
 #include "lcdspi.h"
 #include <hardware/flash.h>
 #include <hardware/watchdog.h>
+#include "pico/bootrom.h"
 #include "config.h"
 
 #include "ff.h"
@@ -36,7 +37,9 @@
 #include "key_event.h"
 
 #include "proginfo.h"
-#include "uf2.h"
+#include "swap.h"
+#include "sdmmc.h"
+#include "controller/update.h"
 #include "ui.h"
 
 FATFS fat;
@@ -44,7 +47,7 @@ FATFS fat;
 #define DEBOUNCE_LIMIT 25
 
 // SD card guaranteed present on initial startup
-bool sd_insert_state = true;
+volatile bool sd_insert_state = true;
 
 bool sd_card_inserted(void)
 {
@@ -98,64 +101,51 @@ void reboot(void) {
   watchdog_reboot(0, 0, 0);
 }
 
+static void sd_changed(uint gpio, uint32_t events)
+{
+  (void)gpio;
+  (void)events;
+  MMC_removed();
+  sd_insert_state=false;
+}
+
 void load_firmware_by_path(const char *path)
 {
-  text_directory_ui_set_status("Loading app...");
-
-  // Attempt to load the application from the SD card
-  enum uf2_result_e result = load_application_from_uf2(path);
-
-  switch (result)
-  {
-    case UF2_LOADED:
-      text_directory_ui_set_status("Launching...");
-      DEBUG_PRINT("launching app\n");
-      // trigger a reboot - stage3 will launch the app
-      reboot();
-      break;
-    case UF2_WRONG_PLATFORM:
-      text_directory_ui_set_status("ERR: Not for this device");
-      DEBUG_PRINT("wrong platform\n");
-      break;
-    case UF2_BAD:
-      text_directory_ui_set_status("ERR: Bad UF2 file");
-      DEBUG_PRINT("bad uf2\n");
-      break;
-    default:
-      text_directory_ui_set_status("ERR: Unexpected error");
-      DEBUG_PRINT("unexpected error\n");
-      break;
+  tud_task();
+  if (usb_msc_is_mounted() || tud_mounted()) {
+    text_directory_ui_set_status("Disconnect USB storage first");
+    return;
   }
+  if (!os_online()) {
+    text_directory_ui_set_status("Insert SD card");
+    return;
+  }
+  usb_msc_stop();
+  const char *error=os_switch(path);
+  if (!error) {
+    reboot();
+    return;
+  }
+  /* Reading the resume hint may reuse the switcher's message buffer. */
+  char result[35];
+  strlcpy(result,error,sizeof result);
+  bool same_card=os_online();
+  /* Reinitialize after FAT errors. Never flush a stale window to another SD. */
+  fs_deinit();
+  if (sd_card_inserted() && fs_init() && sd_card_inserted()) {
+    text_directory_ui_init(same_card ? path : NULL);
+    text_directory_ui_switch_result(result);
+  } else sd_insert_state=false;
+  tud_connect();
 }
 
 void final_selection_callback(const char *path)
 {
-  char status_message[128];
-  const char *extension = ".uf2";
-
-  if (path == NULL)
-  {
-    // Reboot into current app
-    reboot();
-  }
-
-  // Trigger firmware loading with the selected path
-  DEBUG_PRINT("selected: %s\n", path);
-
-  size_t path_len = strlen(path);
-  size_t ext_len = strlen(extension);
-
-  if (path_len < ext_len || strcmp(path + path_len - ext_len, extension) != 0)
-  {
-    DEBUG_PRINT("not a uf2: %s\n", path);
-    snprintf(status_message, sizeof(status_message), "ERR: File must be .uf2");
-    text_directory_ui_set_status(status_message);
+  if (!path) {
+    if (os_bootable()) reboot();
+    else text_directory_ui_set_status("Select a UF2 and press Enter");
     return;
   }
-
-  snprintf(status_message, sizeof(status_message), "SEL: %s", path);
-  text_directory_ui_set_status(status_message);
-
   load_firmware_by_path(path);
 }
 
@@ -172,10 +162,13 @@ int main()
   gpio_set_dir(SD_DET_PIN, GPIO_IN);
   gpio_pull_up(SD_DET_PIN);  // Enable pull-up resistor
   gpio_set_inover(SD_DET_PIN, GPIO_OVERRIDE_INVERT);
+  gpio_set_irq_enabled_with_callback(SD_DET_PIN, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL,
+                                     true, sd_changed);
 
 #if PICO_RP2350
   {
-    uint8_t __attribute__((aligned(4))) workarea[4 * 1024];
+    // The aligned ROM scratch area alone would fill the whole CPU stack.
+    static uint8_t __attribute__((aligned(4))) workarea[4 * 1024];
     uintptr_t app_start_offset = 0;
     uint32_t app_size = 0;
 
@@ -185,6 +178,7 @@ int main()
       return false;
     }
     // After this 0x10000000 should be remapped to the start of the app partition
+    if (app_start_offset!=8192 || app_size!=APP_END) reset_usb_boot(0,0);
     bl_remap_flash(app_start_offset, app_size);
   }
 #endif
@@ -204,10 +198,11 @@ int main()
   usb_msc_init();
 #endif
 
-  text_directory_ui_init();
+  text_directory_ui_init(NULL);
   text_directory_ui_set_final_callback(final_selection_callback);
 
   keypad_init();
+  controller_cancel_registration();
 
   while (keypad_get_key() > 0)
   {
@@ -215,6 +210,9 @@ int main()
   }
 
   text_directory_ui_update_title();
+#if ENABLE_STM32_UPDATE
+  text_directory_ui_check_controller();
+#endif
   while (true)
   {
     text_directory_ui_run();

@@ -102,9 +102,9 @@ enum bootmode_e read_bootmode()
   init_i2c_kbd();
 
   int key;
-  int end_time = time_us_32() + 500000; // 0.5s
+  uint32_t start = time_us_32(); // 0.5s
 
-  while (((int)time_us_32() - end_time) < 0)
+  while ((uint32_t)(time_us_32() - start) < 500000u)
   {
     key = read_i2c_kbd();
     switch (key)
@@ -124,6 +124,19 @@ enum bootmode_e read_bootmode()
   return BOOT_DEFAULT;
 }
 
+// Recovery outlives the one-shot F1 event on the controller. Only the
+// exact recovery signature can redirect a boot. Unknown BIOSes and a
+// missing controller keep the ordinary path. Bound each read separately.
+static bool bios_recovery(void)
+{
+  uint8_t reg=0x10, reply[2];
+  if (i2c_write_timeout_us(I2C_KBD_MOD,I2C_KBD_ADDR,&reg,1,false,12000)!=1)
+    return false;
+  sleep_ms(1);
+  return i2c_read_timeout_us(I2C_KBD_MOD,I2C_KBD_ADDR,reply,2,false,12000)==2 &&
+         reply[0]==0xc1 && reply[1]==0x81;
+}
+
 int main()
 {
   char *filename = LOADER;
@@ -137,13 +150,12 @@ int main()
   enum bootmode_e mode = read_bootmode();
 
   uint32_t arg;
-  if (bl_get_command(&mode, &arg))
-  {
-    if (mode == BOOT_RAM)
-    {
-      // Load something other than the UI
-      filename = (char*)arg;
-    }
+  enum bootmode_e requested;
+  bool pending = bl_get_command(&requested, &arg);
+  if (mode == BOOT_DEFAULT) {
+    if (pending) mode=requested;
+    if (mode!=BOOT_UPDATE && mode!=BOOT_SD && bios_recovery()) mode=BOOT_SD;
+    if (mode==BOOT_RAM) filename=(char *)arg;
   }
 
 #if PICO_RP2350

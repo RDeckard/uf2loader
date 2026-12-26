@@ -33,6 +33,8 @@ bool MMC_disk_write(const uint8_t *buff, int sector, unsigned int count);
 #endif
 
 bool MMC_sync(void);
+bool MMC_cid(uint8_t cid[16]);
+void MMC_removed(void);
 uint32_t MMC_get_block_size(void);
 int32_t MMC_get_sector_count(void);
 
