@@ -1,5 +1,7 @@
 /* RAM-only update page for the RP2040 and RP2350 SD menus. Stage3 can independently request recovery. */
 #include "key_event.h"
+#include "language.h"
+#include "lighting.h"
 #include "lcdspi.h"
 #include "ff.h"
 #include "ui.h"
@@ -59,13 +61,15 @@ bool controller_in_recovery(void)
 static void line(int y, int color, const char *s)
 {
   lcd_set_cursor(28,y);
-  lcd_print_string_color((char *)s,color,BLACK);
+  lcd_print_string_color((char *)tr(s),color,BLACK);
 }
 static void version(int y,const char *label, unsigned v)
 {
   char s[34];
-  if (!v) snprintf(s,sizeof s,"%s    Unavailable",label);
-  else snprintf(s,sizeof s,"%s    %u.%u RD%u",label,v>>12,(v>>8)&15,v&255);
+  int width=language_french()?10:9;
+  label=tr_fit(label,width);
+  if (!v) snprintf(s,sizeof s,"%-*s    %s",width,label,tr_fit("Unavailable",18));
+  else snprintf(s,sizeof s,"%-*s    %u.%u RD%u",width,label,v>>12,(v>>8)&15,v&255);
   line(y,WHITE,s);
 }
 /* The legacy resident returns zero for unknown selectors. Require the
@@ -74,6 +78,15 @@ static int detail(unsigned reg)
 {
   int v=info(reg);
   return v>=0 && (v&255)==(int)reg ? v>>8 : -1;
+}
+int controller_light(unsigned reg,int value)
+{
+  if (value>=0) {
+    const uint8_t msg[]={0x80|reg,value};
+    if (!send_bytes(msg,sizeof msg)) return -1;
+    sleep_us(1000);
+  }
+  return detail(reg);
 }
 static void diagnostics(void)
 {
@@ -112,7 +125,7 @@ static void recovery_info(void)
     line(181,CYAN,"Release, then press Enter.");
     return;
   }
-  snprintf(s,sizeof s,"Resident v%d    %d KiB",diag.version,diag.capacity);
+  snprintf(s,sizeof s,"%s v%d    %d KiB",tr_fit("Resident",12),diag.version,diag.capacity);
   line(126,CYAN,s);
   const char *why=diag.reason==3 ? "BIOS startup not confirmed" :
                   diag.reason==2 ? "No valid BIOS installed" :
@@ -125,7 +138,7 @@ static void recovery_info(void)
   else if (diag.trial==3) line(167,WHITE,"Last BIOS startup confirmed");
   else if (diag.trial==0) line(167,WHITE,"Startup check unavailable");
   if (diag.power>=0 && diag.power<=100) {
-    snprintf(s,sizeof s,"Battery %d%%",diag.power);
+    snprintf(s,sizeof s,"%s %d%%",tr_fit("Battery",20),diag.power);
     line(194,WHITE,s);
   } else if (diag.power==254) line(194,WHITE,"USB power only");
   else line(194,YELLOW,"Battery unknown. Connect USB-C");
@@ -136,8 +149,8 @@ static void page(int installed_version, bool preview, bool live)
   draw_rect_spi(20,20,299,299,BLACK);
   line(32,CYAN,"Mainboard BIOS (STM32)");
   draw_rect_spi(28,55,291,55,WHITE);
-  version(78, "Current  ",installed_version);
-  version(102,selected_copy>=0?"Previous ":rescue_file?"Rescue   ":"Available",get16(ui.cache+6));
+  version(78, "Current",installed_version);
+  version(102,selected_copy>=0?"Previous":rescue_file?"Rescue":"Available",get16(ui.cache+6));
   if (live) {
     line(132,CYAN,"Keyboard and power control");
     line(169,YELLOW,"Keep power connected.");
@@ -170,7 +183,7 @@ static void page(int installed_version, bool preview, bool live)
 static void progress(unsigned percent)
 {
   char msg[34];
-  snprintf(msg,sizeof msg,"Writing BIOS           %3u%%",percent);
+  snprintf(msg,sizeof msg,"%-23s%3u%%",tr_fit("Writing BIOS",22),percent);
   line(198,WHITE,msg);
   if (percent) draw_rect_spi(28,225,27+264*percent/100,232,CYAN);
 }
@@ -251,7 +264,7 @@ static const char *confirm(bool live)
       unsigned remaining=10-elapsed/1000;
       if (remaining!=shown) {
         char text[32];
-        snprintf(text,sizeof text,"Back to menu in %2u s",remaining);
+        snprintf(text,sizeof text,"%s %2u s",tr_fit("Back to menu in",24),remaining);
         int y=recovery_page?235:213;
         draw_rect_spi(28,y-1,275,y+12,BLACK);
         line(y,WHITE,text);
@@ -291,7 +304,7 @@ static const char *preview_update(int installed)
     int key=info(FIFO_REG);
     if (key<0) return "Cannot read BIOS keyboard";
     if (key==(ESC<<8|1) || key==0x1b01) return "Update cancelled";
-    if (key==(ENTER<<8|1)) return NULL;
+    if (key==(ENTER<<8|1)) return lighting_confirm() ? NULL : "Update cancelled";
     sleep_ms(20);
   }
   return "Update cancelled";
@@ -332,6 +345,7 @@ static const char *run_update(void)
   int id=info(PROBE_REG);
   if (id!=ACTIVE_PROBE && id!=RESCUE_PROBE) return "BIOS update unavailable";
   if (id==ACTIVE_PROBE) {
+    if (!lighting_visible()) return "Check LCD brightness";
     const char *battery=check_battery();
     if (battery) return battery;
   }

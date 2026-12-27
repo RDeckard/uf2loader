@@ -7,6 +7,8 @@ add_subdirectory(lib/binary_info_reader)
 
 add_executable(ui
   main.c
+  lighting.c
+  language.c
   swap.c
   swap_port.c
   key_event.c
@@ -24,11 +26,12 @@ else ()
   set_target_properties(ui PROPERTIES OUTPUT_NAME "BOOT2350")
 endif()
 
+target_compile_definitions(ui PRIVATE LCD_LATIN_ACCENTS=1)
 target_compile_options(ui PRIVATE -mno-unaligned-access)
 
 pico_set_program_name(ui "uf2load")
 pico_set_program_description(ui "UI for UF2 Loader")
-pico_set_program_version(ui "${VERSION_STRING}+pc.1")
+pico_set_program_version(ui "${VERSION_STRING}+pc.3")
 
 target_include_directories(ui PRIVATE
         ${CMAKE_CURRENT_LIST_DIR}
@@ -62,4 +65,4 @@ pico_add_extra_outputs(ui)
 
 target_link_options(ui PRIVATE -Wl,--print-memory-usage)
 
-target_compile_options(ui PRIVATE -DENABLE_RAM_APPS=0 -DENABLE_USB=1)
+target_compile_options(ui PRIVATE -DENABLE_USB=1)

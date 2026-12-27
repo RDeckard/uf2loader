@@ -37,7 +37,10 @@
 #include "key_event.h"
 
 #include "proginfo.h"
+#include "lighting.h"
 #include "swap.h"
+#include "language.h"
+#include "handoff.h"
 #include "sdmmc.h"
 #include "controller/update.h"
 #include "ui.h"
@@ -123,6 +126,8 @@ void load_firmware_by_path(const char *path)
   usb_msc_stop();
   const char *error=os_switch(path);
   if (!error) {
+    if (os_ram_path()) bl_stage3_command(BOOT_RAM, (uintptr_t)os_ram_path());
+    else if (os_language_handoff()) language_send(language_french());
     reboot();
     return;
   }
@@ -151,6 +156,9 @@ void final_selection_callback(const char *path)
 
 int main()
 {
+  /* F1 can intercept the first boot after a switch. Don't forward that
+   * one-shot request to a later Run, or to a different OS. */
+  language_discard();
   stdio_init_all();
 
   uart_init(uart0, 115200);
@@ -198,11 +206,11 @@ int main()
   usb_msc_init();
 #endif
 
-  text_directory_ui_init(NULL);
-  text_directory_ui_set_final_callback(final_selection_callback);
-
   keypad_init();
   controller_cancel_registration();
+  lighting_start(true);
+  text_directory_ui_init(NULL);
+  text_directory_ui_set_final_callback(final_selection_callback);
 
   while (keypad_get_key() > 0)
   {

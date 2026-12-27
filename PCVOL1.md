@@ -55,6 +55,23 @@ the restart. The next normal power-on starts the installed OS. Opening
 the menu does not save the volume. The backup happens when the user
 confirms a switch.
 
+## Optional language hint
+
+If your OS accepts a default language, add `--boot-language` when declaring
+its volume. The packager writes the seven ASCII bytes `PCLANG1` and a NUL
+at offsets 288–295 of the final 512-byte UF2 block, outside the payload.
+This leaves the flash layout unchanged. Older menus can ignore the hint.
+
+After successfully initializing or restoring a volume, the menu sets
+watchdog scratch word 2 to `0x4c31656e` (English) or `0x4c316672` (French),
+then word 1 to `0x50434c31` before restarting. No hint is sent when
+keeping an existing volume, running the installed OS or cancelling.
+
+At startup, before reusing those registers, check word 1. Only when it
+matches, read word 2 and clear both words, leaving word 0 alone. Ignore
+unknown values. Keep an explicit user choice separate from an inherited
+default so it survives a round trip through another OS.
+
 ## Wire format
 
 An unsigned, dense application UF2 ends with one additional 256-byte payload immediately after the page-padded executable. Number that block in the same family, increment its family's numBlocks throughout, and leave the RP2350 E10 work-around block intact. Offsets below are in that final payload. Integers are unsigned 32-bit little endian. CRC is the usual zlib CRC32, initially zero.

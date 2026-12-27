@@ -8,6 +8,7 @@ installed OS, even without the card. For a new device, see [Installation](#insta
 | --- | --- |
 | **Run** | Starts the installed OS. The bracketed row runs it directly. A matching UF2 is checked first. |
 | **Review** | Shows what will happen to your data before you install the selected UF2. |
+| **Run RAM** | Starts a temporary application. Restart to return to the installed OS. |
 | **Check** | Checks a file the menu could not identify from its last block. |
 
 To install an update, select **the UF2 file**. Compare **SD version** on that
@@ -18,6 +19,26 @@ unchanged until you switch.
 | Select the OS file | Check which data will be saved and restored |
 | --- | --- |
 | ![PicoLua selected in the boot menu](img/boot-menu.png) | ![Review before switching from PicoMite to PicoLua](img/switch-os.png) |
+
+The menu remembers its last visible LCD level on the card. Use **Alt+,**
+to dim and **Alt+.** to brighten. With a compatible BIOS you can dim to
+zero. Restarting restores a visible level and turns the keyboard light off.
+
+For **Run RAM**, use a trusted SDK `no_flash` UF2 built for your board.
+The menu checks the image before asking the resident to load it from SD.
+Launching it leaves the OS and backups alone. The program itself can still
+write to storage.
+
+### Menu language
+
+For French, copy [i18n.fr.txt](translations/i18n.fr.txt) to
+`/UF2Loader/i18n.fr.txt` on the SD card. Press **L** in the boot menu.
+**L FR** switches to French and **L EN** to English. The menu remembers
+your choice on that card. English works without a translation file.
+
+On a first install or a switch to another OS, a [participating OS](PCVOL1.md#optional-language-hint)
+can use the menu language until you choose one in that OS. **Run** and
+updates of the same OS keep its settings.
 
 ## Switching OS
 
@@ -33,6 +54,11 @@ the review screen. Press Esc to cancel, or wait 30 seconds.
   incoming OS has no storage declaration, including some first installs.
   Internal data from an undeclared OS can be overwritten. Export it yourself
   before you leave that OS. A recognized outgoing volume is still saved.
+
+For external UF2 files with address gaps, whole sectors absent from the
+file remain intact. Missing pages **inside a written 4 KiB sector are
+erased**. Check that the OS supports the bootloader's flash layout before
+confirming with **F2**. A valid UF2 alone cannot establish this.
 
 Keep power connected and the card inserted until the restart. The menu
 compares the new backup with internal storage and verifies the recovery

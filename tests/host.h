@@ -1,6 +1,8 @@
 /* Only SDK declarations. Hardware setup and flash access are dead sections.
  * The simulator below defines every SDK call used by the tested UI paths. */
 #pragma once
+typedef struct { unsigned scratch[8]; } host_watchdog_t;
+extern host_watchdog_t *watchdog_hw;
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>

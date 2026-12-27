@@ -365,6 +365,30 @@ void draw_battery_icon(int x0, int y0, int level) {
  Any characters not in the font will print as a space.
  The char is printed at the current location defined by current_x and current_y
 *****************************************************************************************/
+#ifdef LCD_LATIN_ACCENTS
+// Menu translations use one Latin-1 cell per letter. Preserve the symbol
+// font in other programs linked against the same display driver.
+static unsigned char *accent_glyph(unsigned char c, unsigned char *original) {
+    static unsigned char accents[][13] = {
+        {0xc9, 0x08,0x10,0x7e,0x40,0x40,0x78,0x40,0x40,0x40,0x7e,0,0}, // É
+        {0xe0, 0,0x20,0x10,0,0x3c,0x02,0x3e,0x42,0x42,0x3e,0,0}, // à
+        {0xe2, 0,0x18,0x24,0,0x3c,0x02,0x3e,0x42,0x42,0x3e,0,0}, // â
+        {0xe7, 0,0,0,0,0x3c,0x40,0x40,0x40,0x40,0x3c,0x08,0x18}, // ç
+        {0xe8, 0,0x20,0x10,0,0x3c,0x42,0x42,0x7c,0x40,0x3c,0,0}, // è
+        {0xe9, 0,0x08,0x10,0,0x3c,0x42,0x42,0x7c,0x40,0x3c,0,0}, // é
+        {0xea, 0,0x18,0x24,0,0x3c,0x42,0x42,0x7c,0x40,0x3c,0,0}, // ê
+        {0xee, 0,0x10,0x28,0,0x10,0x10,0x10,0x10,0x10,0x10,0,0}, // î
+        {0xf4, 0,0x18,0x24,0,0x3c,0x42,0x42,0x42,0x42,0x3c,0,0}, // ô
+        {0xf9, 0,0x20,0x10,0,0x42,0x42,0x42,0x42,0x42,0x3c,0,0}, // ù
+        {0xfb, 0,0x18,0x24,0,0x42,0x42,0x42,0x42,0x42,0x3c,0,0}, // û
+    };
+    if (c>=0xc0)
+        for (unsigned i=0;i<sizeof accents/sizeof accents[0];i++)
+            if (accents[i][0]==c) return accents[i]+1;
+    return original;
+}
+#endif
+
 void lcd_print_char( int fc, int bc, char c, int orientation) {
     unsigned char *p, *fp, *np = NULL;
     int modx, mody, scale = 0x01;
@@ -380,6 +404,9 @@ void lcd_print_char( int fc, int bc, char c, int orientation) {
     if (c >= fp[2] && c < fp[2] + fp[3]) {
         p = fp + 4 + (int) (((c - fp[2]) * height * width) / 8);
         np = p;
+#ifdef LCD_LATIN_ACCENTS
+        if (width==8 && height==12) np=accent_glyph((unsigned char)c,p);
+#endif
 
         draw_bitmap_spi(current_x + modx, current_y + mody, width, height, scale, fc, bc, np);
     } else {

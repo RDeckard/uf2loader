@@ -1,5 +1,7 @@
 /* Only the RAM menu owns the SD and flash during an OS transition. */
 #include "swap.h"
+#include "language.h"
+#include "lighting.h"
 #include "config.h"
 #include "ui.h"
 #include "key_event.h"
@@ -112,14 +114,18 @@ bool os_program(uint32_t offset,const uint8_t *page) {
     return ok;
 }
 
-static void line(unsigned y,unsigned color,const char *s) {
+static void raw_line(unsigned y,unsigned color,const char *s) {
     lcd_set_cursor(28,y);
     lcd_print_string_color((char *)s,color,BLACK);
 }
 
+static void line(unsigned y,unsigned color,const char *s) {
+    raw_line(y,color,tr(s));
+}
+
 void os_progress(const char *text,unsigned percent) {
     char message[35];
-    snprintf(message,sizeof message,"%s  %u%%",text,percent);
+    snprintf(message,sizeof message,"%s  %u%%",tr_fit(text,28),percent);
     text_directory_ui_set_status(message);
 }
 
@@ -144,9 +150,9 @@ const char *ui_confirmation_error(void) {
 }
 
 static void countdown(unsigned seconds,bool recovery) {
-    char timer[16];
-    snprintf(timer,sizeof timer,recovery?"Back in %2u s":"Cancels in %2u s",seconds);
-    lcd_set_cursor(recovery?196:172,32);
+    char timer[17];
+    snprintf(timer,sizeof timer,"%s %2u s",tr_fit(recovery?"Back in":"Cancels in",11),seconds);
+    lcd_set_cursor(292-8*strlen(timer),32);
     lcd_print_string_color(timer,CYAN,BLACK);
 }
 
@@ -155,19 +161,23 @@ bool os_confirm(const prompt_t *p) {
     char s[34];
     bool manual=p->outside || p->returning;
     confirmation_error=NULL;
+    if (!lighting_visible()) {
+        confirmation_error="Check LCD brightness";
+        return false;
+    }
     draw_rect_spi(20,20,299,299,BLACK);
-    line(32,CYAN,p->recovery?"Resume switch":"Switch OS");
+    raw_line(32,CYAN,p->recovery?tr_fit("Resume switch",16):"Switch OS");
     draw_rect_spi(28,55,291,55,WHITE);
     /* Each name gets a full 33-column row. The previous OS and the
      * owner of the volume being saved need not be the same. */
     line(63,CYAN,p->returning?"Leaving external OS":"Leaving");
-    line(79,WHITE,p->from);
+    raw_line(79,WHITE,!strcmp(p->from,"Unidentified OS")?tr(p->from):p->from);
     if (p->owner) {
         size_t n=strlen(p->owner);
         bool different=strncmp(p->from,p->owner,n) || (p->from[n] && p->from[n]!=' ');
         if (different) {
-            snprintf(s,sizeof s,"Owner: %.23s",p->owner);
-            line(95,WHITE,s);
+            snprintf(s,sizeof s,"%s: %.23s",tr_fit("Owner",8),p->owner);
+            raw_line(95,WHITE,s);
         }
         line(different?111:95,WHITE,p->recovery?"Entire internal volume on SD":
                                                  "Copy entire internal volume to SD");
@@ -175,7 +185,7 @@ bool os_confirm(const prompt_t *p) {
         line(95,YELLOW,"No backup. Local data may be lost");
     else line(95,WHITE,"No internal data to save");
     line(130,CYAN,p->outside?"Starting external UF2":"Starting");
-    line(146,WHITE,p->to);
+    raw_line(146,WHITE,p->to);
     if (p->outside) {
         line(162,YELLOW,"No automatic backup on exit.");
         line(178,YELLOW,"Its internal data may be lost.");
@@ -184,12 +194,13 @@ bool os_confirm(const prompt_t *p) {
     } else if (p->action==BLANK) {
         line(162,WHITE,"No SD copy for this OS yet.");
         if (p->target_name && strlen(p->target_name)<=16) {
-            snprintf(s,sizeof s,"Empty volume for %.16s",p->target_name);
-            line(178,WHITE,s);
+            snprintf(s,sizeof s,"%s %.16s",tr_fit("Empty volume for",16),p->target_name);
+            raw_line(178,WHITE,s);
         } else line(178,WHITE,"This OS gets an empty volume.");
     } else if (p->action==NONE) line(162,WHITE,"No internal storage.");
     else line(162,WHITE,"Keep existing internal data.");
-    if (p->rollback) line(194,YELLOW,"Older copy! Latest unavailable.");
+    if (p->sparse) line(194,YELLOW,"Gaps in written sectors erased");
+    else if (p->rollback) line(194,YELLOW,"Older copy! Latest unavailable.");
     line(209,WHITE,"Keep power and SD connected.");
     line(225,WHITE,"Return: hold F1 on boot, same SD");
     draw_rect_spi(28,247,291,247,WHITE);
@@ -215,8 +226,11 @@ bool os_confirm(const prompt_t *p) {
         if (elapsed>=WAIT_MS || key==0xb101 || key==0x1b01) return false;
         if (!key) drained=true;
         if (drained && key==(manual ? 0x8201 : 0x0a01)) {
-            draw_rect_spi(172,32,291,43,BLACK);
-            line(260,YELLOW,"Working...                     ");
+            if (!lighting_confirm()) return false;
+            draw_rect_spi(164,32,291,43,BLACK);
+            snprintf(s,sizeof s,"%-31s",tr_fit("Working...",31));
+            draw_rect_spi(28,260,291,271,BLACK);
+            raw_line(260,YELLOW,s);
             if (os_online()) return true;
             break;
         }

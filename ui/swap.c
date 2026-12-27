@@ -1,6 +1,7 @@
 /* Protected SD menu. Only this file decides what may be erased. All offsets
  * are relative to the application mapping (including on RP2350). */
 #include "swap.h"
+#include "language.h"
 #include "ff.h"
 #include <stdio.h>
 #include <string.h>
@@ -47,13 +48,14 @@ typedef struct {
     device_t device;
     uint32_t serial, source_serial, action, external, unmanaged, marker;
     image_t image;
-    declaration_t target;
+    union { declaration_t target; uint8_t map[128]; };
     volume_t source;
     char owner[24], from[34], leaf[34];
     uint32_t saved, source_crc, generation, data_crc, reserved, check;
 } job_t;
 #define BINDING 0x32444e42u
 #define COPY_V2 0x324b4250u
+#define SPARSE 0x3150414du
 #define JOB_V2  0x324a5350u
 #define V2_PATH ROOT "SWITCH.V2"
 _Static_assert(sizeof(declaration_t)==128 && sizeof(binding_t)<=128, "PCVOL1 ABI");
@@ -63,7 +65,10 @@ static declaration_t incoming, active;
 static image_t image;
 static binding_t binding;
 static uint32_t live_serial;
-static bool external;
+static bool external, discontinuous;
+static uint8_t touched[sizeof job.map];
+static uint16_t layout[APP_END/SECTOR_BYTES];
+_Static_assert(sizeof layout / sizeof layout[0]<=8*sizeof touched, "sector bitmap");
 static char hint[36];
 
 static FIL file;
@@ -295,19 +300,89 @@ static bool first_sector(unsigned size,uint32_t family,bool recovering) {
 /* Probe, repeat after consent, then compare every sector BEFORE erasing it.
  * The UF2 CRC includes the unmodified metadata and any RP2350 dummy page.
  * The code CRC covers the normalized executable only. */
+/* The installed resident reopens the file with Petit FatFs, which accepts
+ * short names only. Ask FatFs for each *actual* alias, including directories.
+ * Keep the resulting string in SRAM across the one-shot watchdog reset. */
+#define RAM_BASE 0x20000000u
+#define RAM_LIMIT (MODEL==1 ? 0x2003f000u : 0x2007e000u)
+static char ram_path[512];
+const char *os_ram_path(void) { return *ram_path ? ram_path : NULL; }
+
+static bool short_path(const char *path,FSIZE_t length) {
+    if (*path=='/') ++path;
+    size_t n=strlen(path), out=0;
+    if (!n || n>=sizeof ram_path) return false;
+    char *prefix=(char *)sector;
+    memcpy(prefix,path,n+1);
+    for (char *p=prefix;*p;) {
+        char *end=strchr(p,'/');
+        if (end) *end=0;
+        FILINFO info;
+        if (!*p || !strcmp(p,".") || !strcmp(p,"..") || strchr(p,':') || strchr(p,'\\') ||
+            f_stat(prefix,&info)!=FR_OK || !!(info.fattrib&AM_DIR)!=!!end ||
+            (!end && info.fsize!=length)) return false;
+        const char *alias=*info.altname ? info.altname : info.fname;
+        size_t len=strlen(alias);
+        if (!len || len>12 || out+1+len>=sizeof ram_path) return false;
+        ram_path[out++]='/';
+        for (size_t j=0;j<len;j++) {
+            unsigned char c=alias[j];
+            if (c<33 || c>126 || c=='/') return false;
+            ram_path[out++]=(c>='a' && c<='z') ? c-'a'+'A' : c;
+        }
+        if (!end) break;
+        *end='/';
+        p=end+1;
+    }
+    ram_path[out]=0;
+    return out && ram_path[out-1]!='/' && same_card();
+}
+
+/* Validate all blocks before handing a no_flash image to BOOT_RAM. Never
+ * fall through to the installer after seeing an SRAM destination. */
+static bool ram_image(const char *path,unsigned total) {
+    uint32_t family=word(block+28);
+    if (total<2 || total>(RAM_LIMIT-RAM_BASE)/PAGE_BYTES ||
+        (MODEL==1 ? family!=0xe48bff56u : family!=0xe48bff59u && family!=0xe48bff5bu))
+        return finish(false);
+    for (unsigned i=0;i<total;i++) {
+        if ((i && !uf2_header()) || word(block+8)!=0x2000 ||
+            word(block+12)!=RAM_BASE+i*PAGE_BYTES || word(block+20)!=i ||
+            word(block+24)!=total || word(block+28)!=family) return finish(false);
+        if (i<SECTOR_BYTES/PAGE_BYTES) memcpy(sector+i*PAGE_BYTES,block+32,PAGE_BYTES);
+    }
+    unsigned v=MODEL==1 ? PAGE_BYTES:0;
+    uint32_t sp=word(sector+v), pc=word(sector+v+4);
+    if (!finish(sp>RAM_BASE && sp<=SRAM_TOP && !(sp&3) && (pc&1) &&
+                pc>RAM_BASE && pc<RAM_BASE+total*PAGE_BYTES)) return false;
+#if !PICO_RP2040
+    if (!image_def(total*PAGE_BYTES,family)) return false;
+#endif
+    if (short_path(path,total*BLOCK)) return true;
+    *ram_path=0;
+    return false;
+}
+
 enum pass { PROBE, RECHECK, INSTALL };
 static bool malformed;
+static bool language_capable, send_language;
+bool os_language_handoff(void) { return send_language; }
 static bool code_pass(const char *path,enum pass pass,bool recovering) {
     if (!same_card() || f_open(&file,path,FA_READ)!=FR_OK) return false;
     char installing[29];
-    if (pass==INSTALL)
-        snprintf(installing,sizeof installing,"Installing %.17s",external ? filename : incoming.name);
+    if (pass==INSTALL) {
+        const char *verb=tr_fit("Installing",12);
+        snprintf(installing,sizeof installing,"%s %.*s",verb,
+                 27-(int)strlen(verb),external ? filename : incoming.name);
+    }
     const char *phase=pass==INSTALL ? installing :
                       pass==RECHECK ? "Rechecking selected UF2" :
                       recovering ? "Matching original UF2" : "Checking UF2";
     FSIZE_t size=f_size(&file);
     if (size%BLOCK || !size || size/BLOCK>APP_END/PAGE_BYTES+1 || !uf2_header())
         return finish(false);
+    if (pass==PROBE && !recovering && word(block+12)==RAM_BASE)
+        return ram_image(path,size/BLOCK);
     uint32_t file_crc=0, code=0;
     bool dummy=MODEL==2 && word(block+28)==0xe48bff57u;
     unsigned total=size/BLOCK-dummy, bias=0;
@@ -324,37 +399,63 @@ static bool code_pass(const char *path,enum pass pass,bool recovering) {
     if (MODEL==1 ? (family!=0xe48bff56u || total<2) :
         (family!=0xe48bff59u && family!=0xe48bff5au && family!=0xe48bff5bu))
         return finish(false);
-    unsigned bytes=total*PAGE_BYTES;
-    bool found=false;
+    unsigned bytes=total*PAGE_BYTES, index=0, next=0;
+    bool found=false, entry=false, sparse=false;
     uint32_t pc=0;
-    for (unsigned off=0;off<bytes;off+=SECTOR_BYTES) {
-        unsigned used=bytes-off;
-        if (used>SECTOR_BYTES) used=SECTOR_BYTES;
+    if (pass==PROBE) {
+        memset(layout,0,sizeof layout);
+        memset(touched,0,sizeof touched);
+    }
+    unsigned report_at=0;
+    while (index<total) {
+        unsigned addr=word(block+12)-XIP;
+        if ((!index && addr) || addr>=APP_END) return finish(false);
+        unsigned off=addr & ~(SECTOR_BYTES-1), slot=off/SECTOR_BYTES;
+        unsigned used=0, mask=0;
         memset(sector,255,sizeof sector);
-        for (unsigned j=0;j<used;j+=PAGE_BYTES) {
-            unsigned index=(off+j)/PAGE_BYTES;
-            if ((index && !uf2_header()) || word(block+8)!=0x2000 ||
-                word(block+12)!=XIP+off+j || word(block+20)!=index+bias ||
-                word(block+24)!=total+bias || word(block+28)!=family) return finish(false);
+        do {
+            if (addr<next || (addr%PAGE_BYTES) || word(block+8)!=0x2000 ||
+                word(block+20)!=index+bias || word(block+24)!=total+bias ||
+                word(block+28)!=family) return finish(false);
+            if (addr!=next) sparse=true;
+            next=addr+PAGE_BYTES;
+            unsigned j=addr-off;
+            mask|=1u<<(j/PAGE_BYTES);
+            used=j+PAGE_BYTES;
             file_crc=crc(file_crc,block,sizeof block);
             const uint8_t *page=block+32;
             if (descriptor_marker(page)) {
                 malformed=true;
-                if (index+1!=total || !all(page+128,128,255)) return finish(false);
+                if (sparse || index+1!=total || !all(page+128,128,255)) return finish(false);
                 if (pass==PROBE) memcpy(&incoming,page,128);
                 else if (memcmp(&incoming,page,128)) return finish(false);
+                if (pass==INSTALL)
+                    language_capable=!memcmp(block+32+PAGE_BYTES,"PCLANG1",8);
                 found=true;
             }
             memcpy(sector+j,page,PAGE_BYTES);
-        }
+            if (++index==total) break;
+            if (!uf2_header()) return finish(false);
+            addr=word(block+12)-XIP;
+        } while (addr>=off && addr<off+SECTOR_BYTES);
+        if (pass==PROBE) {
+            layout[slot]=mask;
+            touched[slot>>3]|=1u<<(slot&7);
+        } else if (layout[slot]!=mask) return finish(false);
 #if PICO_RP2040
         if (!off) { memset(sector,0,PAGE_BYTES); memset(sector+ACCEPT,0,28); }
 #endif
-        code=crc(code,sector,used-(found?PAGE_BYTES:0));
+        /* Every sector before the final one counts in full. An absent
+         * sector never enters the CRC and is never erased. Inside a
+         * programmed sector, missing pages are erased (0xff). */
+        unsigned span=(index<total || sparse) ? SECTOR_BYTES : used;
+        code=crc(code,sector,span-(found?PAGE_BYTES:0));
         if (!off) {
             pc=word(sector+(MODEL==1 ? PAGE_BYTES : 0)+4);
-            if (!first_sector(bytes,family,recovering && pass!=INSTALL)) return finish(false);
+            if (!first_sector(APP_END,family,recovering && pass!=INSTALL)) return finish(false);
         }
+        if (pc>=XIP+off && pc<XIP+off+SECTOR_BYTES &&
+            (mask&(1u<<((pc-XIP-off)/PAGE_BYTES)))) entry=true;
         if (found) {
             if (!valid_declaration(&incoming,bytes-PAGE_BYTES) || incoming.code!=code ||
                 pc>=XIP+incoming.size || commit_offset!=ACCEPT ||
@@ -362,20 +463,26 @@ static bool code_pass(const char *path,enum pass pass,bool recovering) {
             malformed=false;
         }
         uint32_t fingerprint=crc(0,sector,sizeof sector);
-        if (pass==PROBE) sectors[off/SECTOR_BYTES]=fingerprint;
-        else if (sectors[off/SECTOR_BYTES]!=fingerprint) return finish(false);
+        if (pass==PROBE) sectors[slot]=fingerprint;
+        else if (sectors[slot]!=fingerprint) return finish(false);
         if (pass==INSTALL) {
             if (found) memcpy(sector+used-128,&binding,sizeof binding);
             if (!replace_sector(off)) return finish(false);
         }
-        if (!(off%(16*SECTOR_BYTES)))
-            os_progress(phase,off*100/bytes);
+        /* Report progress in file order, independent of address gaps. */
+        if (report_at<total && index>=report_at) {
+            os_progress(phase,report_at*100/total);
+            report_at+=256;
+        }
     }
+    if (family==0xe48bff5au ? sparse : !entry) return finish(false);
     if (pass==PROBE) {
         image=(image_t){bytes,code,file_crc};
         external=!found;
+        discontinuous=sparse;
     }
-    if (!finish(external!=found && image.code==code && image.file==file_crc)) return false;
+    if (!finish(sparse==discontinuous && external!=found &&
+                image.code==code && image.file==file_crc)) return false;
     os_progress(phase,100);
     return true;
 }
@@ -443,6 +550,7 @@ static bool read_copy(const volume_t *v,unsigned gen,uint32_t *hash,enum operati
     case WRITE:         phase="Restoring user data"; who=NULL; break;
     default: return finish(false);
     }
+    if (who) phase=tr_fit(phase,14);
     if (who) snprintf(label,sizeof label,"%s: %.*s",phase,(int)(sizeof label-3-strlen(phase)),who);
     else snprintf(label,sizeof label,"%s",phase);
     uint32_t got=0;
@@ -507,7 +615,8 @@ static bool save_copy(void) {
     if (f_open(&file,tmp,FA_CREATE_ALWAYS|FA_WRITE)!=FR_OK) return false;
     if (!write_bytes(block,BLOCK)) return finish(false);
     char label[29];
-    snprintf(label,sizeof label,"Saving %.16s data",job.owner);
+    if (language_french()) snprintf(label,sizeof label,"%s %.16s",tr_fit("Saving",11),job.owner);
+    else snprintf(label,sizeof label,"Saving %.16s data",job.owner);
     for (unsigned off=v->start;off<v->end;off+=SECTOR_BYTES) {
         if (!write_bytes(os_flash+off,SECTOR_BYTES)) return finish(false);
         if (!((off-v->start)%(32*SECTOR_BYTES)))
@@ -521,6 +630,29 @@ static bool save_copy(void) {
     return store(path,&c,sizeof c);
 }
 
+/* For external images only, reuse the unused declaration area of the
+ * journal. One bit per 4 KiB sector lets a later boot verify the whole
+ * installed image without the original UF2. Dense records are unchanged. */
+static bool map_valid(const job_t *p) {
+    if (!p->reserved) return true;
+    if (!p->external || p->reserved!=SPARSE || !(p->map[0]&1)) return false;
+    unsigned count=0;
+    for (unsigned i=0;i<8*sizeof p->map;i++) {
+        if (!(p->map[i>>3]&(1u<<(i&7)))) continue;
+        if (i>=APP_END/SECTOR_BYTES) return false;
+        count++;
+    }
+    return count*PAGE_BYTES<=p->image.length && count*SECTOR_BYTES>=p->image.length;
+}
+static bool external_matches(const job_t *p) {
+    if (!p->reserved) return code_crc_at(p->image.length,p->marker)==p->image.code;
+    uint32_t sum=code_crc_at(SECTOR_BYTES,p->marker);
+    for (unsigned i=1;i<APP_END/SECTOR_BYTES;i++)
+        if (p->map[i>>3]&(1u<<(i&7)))
+            sum=crc(sum,os_flash+i*SECTOR_BYTES,SECTOR_BYTES);
+    return sum==p->image.code;
+}
+
 static bool read_job(void) {
     memset(&previous,0,sizeof previous);
     if (absent(V2_PATH)) return true;
@@ -531,7 +663,7 @@ static bool read_job(void) {
         p->marker<=SECTOR_BYTES-4 && !(p->marker&3) &&
         p->leaf[0] && !p->leaf[sizeof p->leaf-1] && !p->owner[sizeof p->owner-1] &&
         !p->from[sizeof p->from-1] && p->external<=1 && p->unmanaged<=1 &&
-        !p->reserved && p->image.length<=APP_END && !(p->image.length%PAGE_BYTES) &&
+        map_valid(p) && p->image.length<=APP_END && !(p->image.length%PAGE_BYTES) &&
         p->image.length>PAGE_BYTES &&
         (!p->source.abi ? !p->saved : valid_volume(&p->source) && p->saved) &&
         (p->external ? p->action==NONE :
@@ -551,7 +683,7 @@ static bool bound(const declaration_t *d,unsigned serial) {
 static int identify(void) {
     live_serial=0;
     if (previous.magic && previous.external &&
-        code_crc_at(previous.image.length,previous.marker)==previous.image.code) return 0;
+        external_matches(&previous)) return 0;
     for (unsigned off=SECTOR_BYTES;off<=APP_END-PAGE_BYTES;off+=PAGE_BYTES) {
         const uint8_t *p=os_flash+off;
         if (word(p)!=0x4f564350u && word(p+116)!=0x56444e45u) continue;
@@ -609,7 +741,7 @@ const char *os_menu_info(menu_info_t *info) {
         info->installed=active.details;
     }
     else if (previous.magic && previous.external &&
-             code_crc_at(previous.image.length,previous.marker)==previous.image.code) {
+             external_matches(&previous)) {
         strcpy(info->current,previous.leaf);
     }
     return NULL;
@@ -624,6 +756,7 @@ enum uf2_hint os_file_hint(const char *path,os_details_t *details) {
     FSIZE_t n=f_size(&file);
     if (!finish(n>=BLOCK && !(n%BLOCK) && f_lseek(&file,n-BLOCK)==FR_OK &&
                 uf2_header() && word(block+8)==0x2000)) return UF2_CHECK;
+    if (word(block+12)>=RAM_BASE && word(block+12)<RAM_LIMIT) return UF2_RAM;
     if (!descriptor_marker(block+32)) return UF2_REVIEW; /* External UF2. */
     declaration_t d;
     memcpy(&d,block+32,sizeof d);
@@ -634,6 +767,8 @@ enum uf2_hint os_file_hint(const char *path,os_details_t *details) {
 
 static bool matching_image(void) {
     return external==previous.external && !memcmp(&image,&previous.image,sizeof image) &&
+           discontinuous==(previous.reserved==SPARSE) &&
+           (!discontinuous || !memcmp(touched,previous.map,sizeof touched)) &&
            (external || !memcmp(&incoming,&previous.target,sizeof incoming));
 }
 bool os_matches_pending(const char *path) {
@@ -654,10 +789,13 @@ static const char *plan(int status) {
     job.external=external;
     job.unmanaged=status==0;
     job.image=image;
-    job.target=incoming;
+    if (discontinuous) {
+        job.reserved=SPARSE;
+        memcpy(job.map,touched,sizeof touched);
+    } else job.target=incoming;
     if (status) label(job.from,&active);
     else if (previous.magic && previous.external &&
-             code_crc_at(previous.image.length,previous.marker)==previous.image.code)
+             external_matches(&previous))
         strcpy(job.from,previous.leaf);
     else strcpy(job.from,"Unidentified OS");
     strcpy(job.leaf,filename);
@@ -716,12 +854,14 @@ static bool install_volume(void) {
     return digest(v)==job.data_crc;
 }
 static bool check_image(void) {
-    if (external) return code_crc_at(image.length,commit_offset)==image.code;
+    if (external) return external_matches(&job);
     const uint8_t *p=os_flash+incoming.size;
     return code_crc_at(incoming.size,commit_offset)==image.code &&
         !memcmp(p,&incoming,sizeof incoming) && bound(&incoming,job.serial);
 }
 const char *os_switch(const char *path) {
+    *ram_path=0;
+    language_capable=send_language=false;
     init_crc();
     const char *leaf=strrchr(path,'/');
     leaf=leaf ? leaf+1 : path;
@@ -746,9 +886,14 @@ const char *os_switch(const char *path) {
     REJECT_UNLESS(code_pass(path,PROBE,false),
                   recovery ? "Restore original UF2 to SD" :
                   malformed?"Invalid OS data declaration":"Invalid UF2 or wrong board");
+    if (*ram_path) {
+        if (!recovery) return NULL;
+        *ram_path=0;
+        return RESUME_REQUIRED;
+    }
     if (recovery) {
         if (!matching_image()) {
-            snprintf(hint,sizeof hint,"Need exact %.23s",previous.leaf);
+            snprintf(hint,sizeof hint,"%s %.23s",tr_fit("Need exact",10),previous.leaf);
             return hint;
         }
         job=previous;
@@ -767,7 +912,7 @@ const char *os_switch(const char *path) {
         .target_name=external?NULL:incoming.name,
         .owner=job.source.abi?job.owner:NULL,
         .action=job.action,.generation=job.generation,.recovery=recovery,
-        .outside=external,.returning=job.unmanaged
+        .outside=external,.returning=job.unmanaged,.sparse=discontinuous
     };
     REJECT_UNLESS(os_confirm(&p),recovery ? RESUME_REQUIRED : SWITCH_CANCELLED);
     REJECT_UNLESS(same_card(),"SD changed. Select again");
@@ -790,6 +935,8 @@ const char *os_switch(const char *path) {
     REJECT_UNLESS(same_card() && !os_bootable(),"Check SD. Retry same UF2");
     REJECT_UNLESS(program_page(commit_offset/PAGE_BYTES*PAGE_BYTES,commit) && os_bootable(),
                   "Check boot page. Retry with SD");
+    send_language=language_capable && !external &&
+        (job.action==RESTORE || job.action==BLANK);
     os_progress(external?"External UF2 verified":"OS and volume verified",100);
     return NULL;
 }

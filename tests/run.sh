@@ -6,7 +6,7 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/picocalc-ui.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$tmp"/pico "$tmp"/hardware/structs
 for header in pico tusb pico/stdio pico/stdlib pico/time pico/platform pico/bootrom \
-    pico/multicore hardware/watchdog hardware/spi hardware/gpio hardware/i2c \
+    pico/multicore hardware/watchdog hardware/structs/watchdog hardware/spi hardware/gpio hardware/i2c \
     hardware/flash hardware/sync hardware/structs/io_qspi hardware/structs/ssi \
     binary_info_reader; do
     : > "$tmp/$header.h"
@@ -25,8 +25,10 @@ for rp2040 in 1 0; do
         -I"$ui/lib/sdmmc" -I"$ui/lib/fatfs" -I"$ui/lib/usb_msc" \
         -I"$menu/common/lcdspi" -I"$menu/common/bootloader" -I"$menu/common/i2ckbd"
     ${CC:-cc} ${CFLAGS:-} "$@" -Dmain=menu_main -c "$ui/main.c" -o "$tmp/main.o"
-    ${CC:-cc} ${CFLAGS:-} "$@" -Wl,--gc-sections "$tmp/main.o" "$ui/swap_port.c" \
+    ${CC:-cc} ${CFLAGS:-} "$@" -Wl,--gc-sections "$tmp/main.o" "$ui/language.c" "$ui/lighting.c" "$ui/swap_port.c" \
         "$ui/text_directory_ui.c" "$ui/controller/update.c" "$ui/key_event.c" \
         "$menu/common/i2ckbd/i2ckbd.c" test.c -o "$tmp/check"
     "$tmp/check"
+    ${CC:-cc} ${CFLAGS:-} "$@" -Wl,--gc-sections images.c -o "$tmp/images"
+    "$tmp/images"
 done

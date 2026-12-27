@@ -5,6 +5,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include "swap.h"
+#include "language.h"
+#include "handoff.h"
+
+static host_watchdog_t watchdog;
+host_watchdog_t *watchdog_hw=&watchdog;
+bool os_language_handoff(void) { return false; }
 #include "ui.h"
 #include "key_event.h"
 #include "text_directory_ui.h"
@@ -84,8 +90,8 @@ void lcd_print_string_color(char *s,int fg,int bg) {
         arrows=true;
     }
     if (x==24 && bg==LITEGRAY) strcpy(selected,s);
-    if (!strcmp(s,"Mainboard BIOS (STM32)")) f4_seen=true;
-    if (!strcmp(s,"Keyboard and power control")) f4_info=true;
+    if (!strcmp(s,"Mainboard BIOS (STM32)") || !strncmp(s,"BIOS de la carte",16)) f4_seen=true;
+    if (!strcmp(s,"Keyboard and power control") || !strcmp(s,"Clavier et alimentation")) f4_info=true;
     if (!strcmp(s,"Menu: hold F1 on startup with SD")) menu_hint=true;
     if (!strcmp(s,"Installed") || !strcmp(s,"SD version")) {
         assert(x==24 && y+12<=268 && fg==CYAN);
@@ -100,8 +106,8 @@ void lcd_print_string_color(char *s,int fg,int bg) {
         assert(x==136 && x+width<230 && y%14==0);
         basic=true;
     }
-    if (!strcmp(s,"Switch OS") || !strcmp(s,"Resume switch")) {
-        resuming=!strcmp(s,"Resume switch");
+    if (!strcmp(s,"Switch OS") || !strcmp(s,"Resume switch") || !strcmp(s,"Reprendre")) {
+        resuming=!strcmp(s,"Resume switch") || !strcmp(s,"Reprendre");
         prompt=true;
         working=false;
         bottom=0;
@@ -110,12 +116,15 @@ void lcd_print_string_color(char *s,int fg,int bg) {
     }
     if (!prompt) return;
     if (x>28 && y==32) {
-        char expected_text[16];
-        snprintf(expected_text,sizeof expected_text,resuming?"Back in %2d s":"Cancels in %2d s",seconds-1);
+        char expected_text[17];
+        if (language_french())
+            snprintf(expected_text,sizeof expected_text,resuming?"Retour dans %2d s":"Annul\xe9 dans %2d s",seconds-1);
+        else snprintf(expected_text,sizeof expected_text,resuming?"Back in %2d s":"Cancels in %2d s",seconds-1);
         assert(x+width==292 && !strcmp(s,expected_text));
         assert(seconds>1 && fg==CYAN && bg==BLACK);
         if (--seconds==30) {
-            assert(strstr(page,resuming?"Esc  Back":"Esc  Cancel"));
+            if (language_french()) assert(strstr(page,resuming?"Esc  Retour":"Esc  Annuler"));
+            else assert(strstr(page,resuming?"Esc  Back":"Esc  Cancel"));
             started=now;
         }
         uint64_t delta=(now/1000-started/1000)*1000;
@@ -123,7 +132,7 @@ void lcd_print_string_color(char *s,int fg,int bg) {
         assert(delta>=expected && delta<=expected+40000);
         return;
     }
-    if (!strncmp(s,"Working",7)) {
+    if (!strncmp(s,"Working",7) || !strncmp(s,"En cours...",11)) {
         assert(y==260 && width==31*8);
         working=true;
         prompt=false;
@@ -144,6 +153,9 @@ enum { PRESS_ENTER=0x0a01, HOLD_ENTER=0x0a02, RELEASE_ENTER=0x0a03,
        PRESS_F2=0x8201, ESCAPE=0xb101, DOWN=0xb601, PRESS_F4=0x8401,
        LOST_KEYBOARD=-1, DROP_CARD=-2, LOST_DISK=-3 };
 static int queue[32],count,reg,late_key;
+#include "lighting.h"
+static unsigned lcd=16,kbd,lcd_writes;
+static char setting[5];
 static bool fail_write,controller_recovery;
 static unsigned deadline,cancels,restarts,offers;
 static uint8_t offered[FRAME];
@@ -169,6 +181,8 @@ int i2c_write_timeout_us(int port,int addr,const uint8_t *p,size_t n,bool stop,u
     sleep_ms(2);
     if (fail_write) { fail_write=false; return 0; }
     if (n==1) reg=p[0];
+    else if (n==2 && p[0]==0x85) lcd=p[1];
+    else if (n==2 && p[0]==0x8a) kbd=p[1];
     else if (n==2 && p[0]==CONTROL) {
         if (p[1]==ENTER_LOADER) controller_recovery=true;
         else if (p[1]==CANCEL) cancels++;
@@ -199,6 +213,8 @@ int i2c_read_timeout_us(int port,int addr,uint8_t *out,size_t n,bool stop,unsign
         case FIFO_REG: r=next_key(); break;
         case PROBE_REG: r=controller_recovery?0x81c1:0x01c1; break;
         case VERSION_REG: r=0x1304; break;
+        case 5: r=(lcd<<8)|5; break;
+        case 10: r=(kbd<<8)|10; break;
         case 0x14: r=0x1041; break;
         case 0x0b: r=(75<<8)|0x0b; break;
         default: abort();
@@ -245,12 +261,42 @@ FRESULT f_readdir(DIR *d,FILINFO *info) {
     return FR_OK;
 }
 FRESULT f_closedir(DIR *d) { return FR_OK; }
+static char pack[12000],pref[8];
+static char *pack_source,*reading;
+static unsigned saves;
+static bool deny_language_write;
 FRESULT f_open(FIL *f,const TCHAR *path,BYTE mode) {
+    reading=NULL;
+    if (!strcmp(path,"/UF2Loader/LCD.TXT")) {
+        assert(!usb);
+        if (mode==FA_READ && !*setting) return FR_NO_FILE;
+        reading=setting;
+    } else if (!strcmp(path,"/UF2Loader/i18n.fr.txt")) {
+        assert(mode==FA_READ);
+        if (!pack_source) return FR_NO_FILE;
+        reading=pack_source;
+    } else if (!strcmp(path,"/UF2Loader/LANG.TXT")) {
+        if (mode!=FA_READ) {
+            assert(mode==(FA_WRITE|FA_CREATE_ALWAYS));
+            if (deny_language_write) return FR_DENIED;
+        } else if (!pref[0]) return FR_NO_FILE;
+        reading=pref;
+    }
+    if (reading) {
+        f->obj.objsize=strlen(reading);
+        return FR_OK;
+    }
     assert(!strcmp(path,"/UF2Loader/STM32/UPDATE.PCR") && mode==FA_READ);
     read_bios=false;
     return FR_OK;
 }
 FRESULT f_read(FIL *f,void *buf,UINT size,UINT *bytes) {
+    if (reading) {
+        *bytes=strlen(reading);
+        assert(*bytes<=size);
+        memcpy(buf,reading,*bytes);
+        return FR_OK;
+    }
     if (read_bios) { *bytes=0; return FR_OK; }
     uint8_t *p=buf;
     enum { BODY=300 };
@@ -270,9 +316,20 @@ FRESULT f_read(FIL *f,void *buf,UINT size,UINT *bytes) {
     return FR_OK;
 }
 FRESULT f_close(FIL *f) { return FR_OK; }
-/* Preview and cancel only. An SD write in this fixture is a failure. */
-FRESULT f_write(FIL *f,const void *p,UINT n,UINT *done) { assert(0); return FR_DISK_ERR; }
-FRESULT f_sync(FIL *f) { assert(0); return FR_DISK_ERR; }
+/* Only menu preferences can write to this simulated SD. */
+FRESULT f_write(FIL *f,const void *p,UINT n,UINT *done) {
+    if (reading==setting) {
+        assert(n==4 && !usb); lcd_writes++;
+        memcpy(setting,p,n); *done=n;
+        return FR_OK;
+    }
+    assert(reading==pref && n==3);
+    saves++;
+    memcpy(pref,p,n);
+    *done=n;
+    return FR_OK;
+}
+FRESULT f_sync(FIL *f) { assert(reading==pref || reading==setting); return FR_OK; }
 bool os_bootable(void) { return bootable; }
 const char *bl_proginfo_filename(void) { return NULL; }
 static bool mismatch,deleted,show_names;
@@ -308,6 +365,9 @@ bool os_matches_pending(const char *path) {
     probes++;
     return !mismatch && strstr(path,"/Zulu #7.UF2");
 }
+#include "proginfo.h"
+const char *os_ram_path(void) { return NULL; }
+void bl_stage3_command(enum bootmode_e mode, uint32_t arg) { assert(0); }
 const char *os_switch(const char *path) {
     switches++;
     strcpy(last_path,path);
@@ -545,6 +605,103 @@ static void test_removal(void) {
     assert(!strcmp(selected,"[Current OS]") && strstr(status,"F4  BIOS update"));
 }
 
+static void test_language(void) {
+    assert(!saves);
+    FILE *f=fopen("../translations/i18n.fr.txt","rb");
+    assert(f && fread(pack,1,sizeof pack,f)<sizeof pack && feof(f));
+    fclose(f);
+    big_dir=false;
+    pack_source=pack;
+    text_directory_ui_init(NULL);
+    assert(language_available() && !language_french() && !saves);
+    key(DOWN);
+    char before[35];
+    strcpy(before,selected);
+    usb=true;
+    key('l'<<8|1);
+    assert(!saves);
+    usb=false;
+    key('l'<<8|1);
+    assert(!strcmp(pref,"fr\n") && language_french() && saves==1 && !strcmp(before,selected));
+    assert(strstr(status,"Examiner"));
+    key('l'<<8|2);
+    key('l'<<8|3);
+    assert(saves==1);
+    f4_seen=f4_info=false;
+    push(PRESS_F4); push(0); key(ESCAPE);
+    assert(f4_seen && f4_info && !strcmp(status,"Mise \xe0 jour annul\xe9""e"));
+    push(PRESS_ENTER); key(ESCAPE);
+    assert(!strcmp(status,"Changement annul\xe9") && saves==1);
+    assert(strstr(page,"Restauration depuis la SD"));
+    text_directory_ui_init(NULL);
+    assert(language_french() && !strcmp(selected,"[OS actuel]"));
+    assert(!strcmp(tr("BIOS updated"),"BIOS mis \xe0 jour"));
+    assert(!strcmp(tr_fit("Unknown",1),"Unknown"));
+    deny_language_write=true;
+    key('L'<<8|1);
+    assert(language_french() && saves==1 && strstr(status,"Langue non"));
+    deny_language_write=false;
+    char *bad[]={NULL,"", "PCMENU1 fr\nRun=Lancer\n",
+                 "PCMENU1 fr\nRun=x\nRun=y\nEND", "PCMENU1 fr\nx=\xc3\nEND",
+                 "PCMENU1 fr\nx=\x1b\nEND","PCMENU1 fr\nx=0123456789012345678901234567890123\nEND"};
+    for (unsigned i=0;i<sizeof bad/sizeof bad[0];i++) {
+        pack_source=bad[i];
+        text_directory_ui_init(NULL);
+        key('l'<<8|1);
+        assert(!language_french() && !language_available() && !strcmp(pref,"fr\n") && saves==1);
+    }
+    pack_source=pack;
+    text_directory_ui_init(NULL);
+    assert(language_french());
+    key('L'<<8|1);
+    assert(!language_french() && saves==2 && !strcmp(pref,"en\n"));
+    text_directory_ui_init(NULL);
+    assert(language_available() && !language_french() && saves==2);
+
+    watchdog.scratch[0]=42;
+    watchdog.scratch[1]=7;
+    watchdog.scratch[2]=8;
+    language_discard();
+    assert(watchdog.scratch[1]==7 && watchdog.scratch[2]==8);
+    language_send(true);
+    assert(watchdog.scratch[1]==0x50434c31 && watchdog.scratch[2]==0x4c316672);
+    language_send(false);
+    assert(watchdog.scratch[1]==0x50434c31 && watchdog.scratch[2]==0x4c31656e);
+    language_discard();
+    assert(!watchdog.scratch[1] && !watchdog.scratch[2] && watchdog.scratch[0]==42);
+    puts("PCLANG1, French menu, F4, switch, SD fallback, write error, key repeat and USB OK");
+}
+
+static void test_lighting(void) {
+    usb=controller_recovery=false;
+    ready=inserted=true;
+    lcd=192; kbd=128;
+    *setting=0;
+    lighting_start(true);
+    assert(lcd==16 && !kbd && !lcd_writes);
+    lcd=96; sleep_ms(200); lighting_poll(false);
+    lcd=0; sleep_ms(1600); lighting_poll(false);
+    assert(!lcd && lcd_writes==1 && !strcmp(setting,"096\n"));
+    kbd=64;
+    assert(!lighting_confirm() && lcd==96 && kbd==64 && lighting_confirm());
+    lcd=0;
+    lighting_start(true);
+    assert(lcd==96 && !kbd);
+    lcd=80; usb=true; lighting_poll(true);
+    assert(lcd_writes==1);
+    usb=false; lighting_poll(true);
+    assert(lcd_writes==2 && !strcmp(setting,"080\n"));
+    lcd=0; lighting_poll(true);
+    assert(!lcd && lcd_writes==2);
+    strcpy(setting,"000\n");
+    lighting_start(true); assert(lcd==16);
+    strcpy(setting,"016x");
+    lighting_start(true); assert(lcd==16 && lcd_writes==2);
+    lcd=224; kbd=32; controller_recovery=true;
+    lighting_start(true); assert(lcd==224 && kbd==32);
+    puts("LCD last visible, zero, restart, keyboard, USB, recovery and invalid preferences OK");
+}
+
 int main(void) {
     keypad_init();
     test_prompt();
@@ -552,6 +709,8 @@ int main(void) {
     test_menu();
     test_f4();
     test_removal();
+    test_language();
+    test_lighting();
     assert(!count);
     printf("RP%s: confirmation, 30..1 s, 29999/30000/30001 ms, keyboard, SD removal, menu, F4 Esc OK\n",
            PICO_RP2040?"2040":"2350");

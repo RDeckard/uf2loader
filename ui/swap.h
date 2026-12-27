@@ -24,7 +24,7 @@ typedef struct {
     unsigned action, generation;
     bool recovery, rollback;
     /* A separate physical key is required for every unmanaged transition. */
-    bool outside, returning, no_backup;
+    bool outside, returning, no_backup, sparse;
 } prompt_t;
 
 /* All callbacks are synchronous. Until the last programming call succeeds
@@ -37,6 +37,8 @@ bool os_erase(uint32_t offset);
 bool os_program(uint32_t offset, const uint8_t *page);
 bool os_confirm(const prompt_t *prompt);
 void os_progress(const char *text, unsigned percent);
+bool os_language_handoff(void);
+const char *os_ram_path(void);
 const char *os_switch(const char *path);
 bool os_bootable(void);
 /* Read-only hints for a newly mounted card. Never authorize installation. */
@@ -50,5 +52,5 @@ typedef struct {
 } menu_info_t;
 const char *os_menu_info(menu_info_t *info);
 bool os_matches_pending(const char *path);
-enum uf2_hint { UF2_CHECK, UF2_REVIEW, UF2_RUN };
+enum uf2_hint { UF2_CHECK, UF2_REVIEW, UF2_RUN, UF2_RAM };
 enum uf2_hint os_file_hint(const char *path, os_details_t *details);

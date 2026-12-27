@@ -35,6 +35,8 @@
 
 #include "ui.h"
 #include "swap.h"
+#include "language.h"
+#include "lighting.h"
 #if ENABLE_STM32_UPDATE
 #include "controller/update.h"
 static bool recovery;
@@ -171,13 +173,18 @@ static void format_file_size(off_t size, int type, char *buf, size_t buf_size)
   }
 }
 
+static void format_current_os(void)
+{
+  if (menu_info.current[0])
+    snprintf(entries[0].name, sizeof entries[0].name, "[%s %s]", tr_fit("Run",8), menu_info.current);
+  else snprintf(entries[0].name, sizeof entries[0].name, "[%s]", tr("Current OS"));
+}
+
 static void set_default_entry()
 {
   entry_count = 0;
   if (!os_bootable()) return;
-  if (menu_info.current[0])
-    snprintf(entries[0].name, sizeof entries[0].name, "[Run %s]", menu_info.current);
-  else strcpy(entries[0].name, "[Current OS]");
+  format_current_os();
   entries[0].type = ENTRY_IS_LAST_APP;
   entries[0].file_size = 0;
   entries[0].details = menu_info.installed;
@@ -223,6 +230,7 @@ static void read_resume_hint(void)
 #if ENABLE_USB
   if (usb_msc_is_mounted() || tud_mounted()) return;
 #endif
+  language_load();
   const char *hint=os_menu_info(&menu_info);
   if (hint) strlcpy(resume_hint,hint,sizeof resume_hint);
   else menu_ready=true;
@@ -306,7 +314,9 @@ static void ui_draw_title(void)
   if (sd_insert_state && menu_info.wanted[0])
     title=pending_index>=0 ? "OS switch interrupted" :
           same_name ? "Different UF2. Need original" : "Original UF2 missing";
-  draw_text(UI_X + 2, UI_Y + 2, title, WHITE, BLACK);
+  draw_text(UI_X + 2, UI_Y + 2, tr_fit(title,28), WHITE, BLACK);
+  if (sd_insert_state && !menu_info.wanted[0] && language_available())
+    draw_text(206,UI_Y+2,language_french() ? "L EN" : "L FR",CYAN,BLACK);
 }
 
 static void ui_draw_empty_tip()
@@ -316,10 +326,10 @@ static void ui_draw_empty_tip()
   draw_rect_spi(UI_X, y_start, UI_X + UI_WIDTH - 1, UI_Y + UI_HEIGHT - STATUS_BAR_HEIGHT - 1,
                 COLOR_BG);
 
-  draw_text(UI_X + 2, y + 2, "No .uf2 files in folder", COLOR_FG, COLOR_BG);
-  draw_text(UI_X + 2, y + 12 + 2, menu_info.wanted[0] ?
-            "Copy the original UF2 to the" : "Please copy .uf2 files to the", COLOR_FG, COLOR_BG);
-  draw_text(UI_X + 2, y + 24 + 2, FW_PATH " folder", COLOR_FG, COLOR_BG);
+  draw_text(UI_X + 2, y + 2, tr("No .uf2 files in folder"), COLOR_FG, COLOR_BG);
+  draw_text(UI_X + 2, y + 12 + 2, tr(menu_info.wanted[0] ?
+            "Copy the original UF2 to the" : "Please copy .uf2 files to the"), COLOR_FG, COLOR_BG);
+  draw_text(UI_X + 2, y + 24 + 2, language_french() ? FW_PATH : FW_PATH " folder", COLOR_FG, COLOR_BG);
 }
 
 // Draw the current path header
@@ -333,16 +343,20 @@ void text_directory_ui_update_path(void)
   int color = COLOR_FG;
   if (!sd_insert_state)
   {
-    snprintf(path_header, sizeof(path_header), "SD card not found");
+    strlcpy(path_header,tr("SD card not found"),sizeof path_header);
   }
   else if (resume_hint[0])
   {
-    strlcpy(path_header, resume_hint, sizeof(path_header));
+    if (pending_index>=0 && menu_info.wanted[0])
+      snprintf(path_header,sizeof path_header,"%s: %.24s",tr_fit("Verified",8),entries[pending_index].name);
+    else strlcpy(path_header,menu_info.wanted[0] ? resume_hint : tr(resume_hint),sizeof path_header);
     color = YELLOW;
   }
   else
   {
-    snprintf(path_header, sizeof(path_header), "Path: SD%.*s", arrows?18:26, current_path);
+    const char *prefix=tr_fit("Path: SD",12);
+    int available=(arrows?26:34)-(int)strlen(prefix);
+    snprintf(path_header,sizeof path_header,"%s%.*s",prefix,available,current_path);
   }
   int y = UI_Y + HEADER_TITLE_HEIGHT;
   draw_rect_spi(UI_X, y, UI_X + UI_WIDTH - 1, y + PATH_HEADER_HEIGHT - 1, COLOR_BG);
@@ -402,8 +416,8 @@ static void ui_draw_version(void)
   if (entry->type == ENTRY_IS_DIR) return;
   bool installed = entry->type == ENTRY_IS_LAST_APP;
   const char *release = entry->details.release;
-  draw_text(FILE_NAME_X, y, installed ? "Installed" : "SD version", CYAN, COLOR_BG);
-  draw_text(DESCRIPTION_X, y, *release ? release : "Unknown", COLOR_FG, COLOR_BG);
+  draw_text(FILE_NAME_X, y, tr_fit(installed ? "Installed" : "SD version",13), CYAN, COLOR_BG);
+  draw_text(DESCRIPTION_X, y, *release ? release : tr_fit("Unknown",19), COLOR_FG, COLOR_BG);
 }
 
 /**
@@ -490,7 +504,7 @@ static void ui_draw_directory_list(void)
       // Draw the entry using the helper function
       if (i != selected_index) ui_draw_directory_entry(i);
     }
-    draw_text(UI_X+2,STARTUP_HINT_Y,"Menu: hold F1 on startup with SD",CYAN,BLACK);
+    draw_text(UI_X+2,STARTUP_HINT_Y,tr("Menu: hold F1 on startup with SD"),CYAN,BLACK);
   }
   ui_update_selected_entry();
   ui_draw_version();
@@ -504,7 +518,7 @@ static void ui_draw_status_bar(void)
   draw_rect_spi(UI_X, y, UI_X + UI_WIDTH - 1, UI_Y + UI_HEIGHT - 1, COLOR_BG);
   draw_line_spi(UI_X, y, UI_X + UI_WIDTH - 1, y, COLOR_FG);
   char truncated_message[UI_WIDTH / 8];
-  strlcpy(truncated_message, status_message, sizeof(truncated_message));
+  strlcpy(truncated_message, tr(status_message), sizeof(truncated_message));
   draw_text(UI_X + 2, y + 2, truncated_message, COLOR_FG, COLOR_BG);
 }
 
@@ -546,7 +560,7 @@ static void ui_set_default_status()
     text_directory_ui_set_status("Recovery   F4  BIOS update");
     return;
   }
-#define BIOS_HINT "    F4  BIOS update"
+#define BIOS_HINT tr_fit("F4  BIOS update",15)
 #else
 #define BIOS_HINT ""
 #endif
@@ -561,11 +575,14 @@ static void ui_set_default_status()
   }
   const dir_entry_t *entry=&entries[selected_index];
   const char *status;
-  if (entry->type==ENTRY_IS_DIR) status="Enter  Open  " BIOS_HINT;
-  else if (entry->type==ENTRY_IS_LAST_APP || entry->hint==UF2_RUN) status="Enter  Run   " BIOS_HINT;
-  else if (pending_index>=0 || entry->hint==UF2_REVIEW) status="Enter  Review" BIOS_HINT;
-  else status="Enter  Check " BIOS_HINT;
-  text_directory_ui_set_status(status);
+  if (entry->type==ENTRY_IS_DIR) status="Enter  Open";
+  else if (entry->type==ENTRY_IS_LAST_APP || entry->hint==UF2_RUN) status="Enter  Run";
+  else if (pending_index<0 && entry->hint==UF2_RAM) status="Enter  Run RAM";
+  else if (pending_index>=0 || entry->hint==UF2_REVIEW) status="Enter  Review";
+  else status="Enter  Check";
+  char bar[35];
+  snprintf(bar,sizeof bar,"%-17s%s",tr_fit(status,16),BIOS_HINT);
+  text_directory_ui_set_status(bar);
 #undef BIOS_HINT
 }
 
@@ -640,6 +657,7 @@ void text_directory_ui_check_controller(void)
 void process_key_event()
 {
   int key = keypad_get_key();
+  if (!recovery) lighting_poll(key==KEY_ENTER || key==KEY_F4);
   if ((key > 0 && status_kind != STATUS_NORMAL) ||
       (status_kind == CANCELLED && ui_millis() - cancelled_at >= 1500u))
   {
@@ -669,6 +687,22 @@ void process_key_event()
 #endif
   switch (key)
   {
+    case 'l':
+    case 'L':
+      if (!language_available() || !sd_insert_state || !os_online()) break;
+#if ENABLE_USB
+      if (usb_msc_is_mounted() || tud_mounted()) break;
+#endif
+      if (!language_toggle())
+      {
+        text_directory_ui_switch_result("Language not saved");
+        break;
+      }
+      if (entry_count && entries[0].type==ENTRY_IS_LAST_APP) format_current_os();
+      update_required=1;
+      status_message[0]=0;
+      ui_refresh();
+      break;
     case KEY_ARROW_UP:
       move_selection(-1);
       break;
@@ -807,6 +841,7 @@ void ui_sd_remount()
   }
 
   // Refresh the directory listing
+  lighting_start(false);
   read_resume_hint();
   load_directory(current_path);
   update_required = 1;
