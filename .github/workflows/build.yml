@@ -6,16 +6,16 @@ on:
       - main
   pull_request:
 
-env:
-  BUILD_TYPE: Release
+permissions:
+  contents: read
 
 jobs:
   build:
     strategy:
       matrix:
-        board: [pico, pico2]
+        board: [pico, pico2_w]
 
-    name: Build UF2 artifacts (pico2)
+    name: Build UF2 artifacts (${{ matrix.board }})
     runs-on: ubuntu-latest
 
     env:
@@ -48,15 +48,15 @@ jobs:
     - name: Install Arm GNU Toolchain (arm-none-eabi-gcc)
       uses: carlosperate/arm-none-eabi-gcc-action@v1
       with:
-        release: '13.3.Rel1'
+        release: '14.2.Rel1'
 
     - name: Install CCache
-      run: sudo apt update && sudo apt install -y ccache
+      run: sudo apt update && sudo apt install -y ccache ninja-build
 
     - name: Configure CMake
       run: |
         cmake -E make_directory ${{runner.workspace}}/build
-        cmake -S ${{github.workspace}}/src -B ${{runner.workspace}}/build \
+        cmake -G Ninja -S ${{github.workspace}}/src -B ${{runner.workspace}}/build \
           -DPICO_SDK_PATH=${{github.workspace}}/pico-sdk \
           -DPICO_BOARD=${{matrix.board}} \
           -DCMAKE_C_COMPILER_LAUNCHER=ccache \
@@ -66,22 +66,15 @@ jobs:
       working-directory: ${{runner.workspace}}/build
       run: |
         ccache --zero-stats || true
-        cmake --build . --config $BUILD_TYPE -j$(nproc)
+        cmake --build . --target ui stage3 -j$(nproc)
         ccache --show-stats || true
+
+    - name: Check menu controls
+      run: sh src/tests/run.sh
 
     - name: Upload artifacts
       uses: actions/upload-artifact@v4
       with:
         name: uf2loader-${{matrix.board}}
         path: ${{runner.workspace}}/output/*.uf2
-
-    # ── Update rolling latest release ────────────────────────────────────────
-    - name: Update latest release
-      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-      uses: softprops/action-gh-release@v2
-      with:
-        tag_name: latest
-        name: Latest Build
-        prerelease: true
-        make_latest: 'true'
-        files: ${{runner.workspace}}/output/*.uf2
+        if-no-files-found: error
