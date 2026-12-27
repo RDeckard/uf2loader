@@ -17,7 +17,7 @@ row with **Installed** on the bracketed row. **Unknown** means that the
 version is unavailable. Replacing a file on the card leaves the installed OS
 unchanged until you switch.
 
-| Select the OS file (earlier simulation) | Review the switch (earlier simulation) |
+| Select the OS file (Pico 2 W simulation) | Review the switch (Pico 2 W simulation) |
 | --- | --- |
 | ![PicoLua selected in the boot menu](img/boot-menu.png) | ![Review before switching from PicoMite to PicoLua](img/switch-os.png) |
 
