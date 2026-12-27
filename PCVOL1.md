@@ -2,7 +2,7 @@
 
 Choose a UUID once for your application. Keep it across compatible releases, even when changing the filename. Reserve a sector-aligned contiguous interval for persistent bytes. The OS owns the contents. A program with no private storage can declare that explicitly.
 
-Add this step to the release build. The command uses only the Python standard library. The example uses the application mapping of a Pico 1 with 2 MiB of flash.
+Leave room for a 256-byte declaration page between the page-padded executable and the volume. Add this step to the release build from the UF2 Loader repository root, choosing an unused output path. The command uses only the Python standard library. The example uses the application mapping of a Pico 1 with 2 MiB of flash.
 
 ~~~sh
 python3 declare.py build/app.uf2 MyApp.uf2 --model 1 \
@@ -10,7 +10,50 @@ python3 declare.py build/app.uf2 MyApp.uf2 --model 1 \
   --volume 0x100000 0x1fc000 1
 ~~~
 
-Publish the resulting **one UF2**. For an app with no storage, use --no-volume in place of --volume. Generate your own UUID. The last number is the data format. With a matching UUID the menu requires the same format and exact bounds. If they change, supply a migration or a separate UUID with explicit user instructions. Never reuse another project's UUID. Use the OS name for `--name` and its full build identifier for `--release` (up to 19 characters). The optional `--description` is the middle column of the menu (up to 11 characters). Pick a concise purpose or language. The highlighted row shows the release from the selected SD file or from the installed OS. None of these display fields owns the volume.
+Publish the resulting **one UF2**. For an app with no storage, use `--no-volume` in place of `--volume`. Generate your own UUID. The last number is the data format. With a matching UUID the menu requires the same format and exact bounds. If they change, supply a migration or a separate UUID with explicit user instructions. Never reuse another project's UUID. Use the OS name for `--name` (up to 23 characters) and its full build identifier for `--release` (up to 19 characters). The optional `--description` is the middle column of the menu (up to 11 characters). Pick a concise purpose or language. The highlighted row shows the release from the selected SD file or from the installed OS. None of these display fields owns the volume.
+
+## Flash limits
+
+| Board | `--model` | Application mapping | Exclusive end offset |
+| --- | --- | --- | --- |
+| Pico 1 (2 MiB) | `1` | Flash starts at `0x10000000`, top 16 KiB reserved | `0x1fc000` |
+| Pico 2 W (4 MiB) | `2` | App partition starts 8 KiB into flash, mapped at `0x10000000` | `0x3fe000` |
+
+On Pico 1, check for `0xe98cc638` at `XIP_BASE + 0x110`. If present,
+the word at `XIP_BASE + 0x114` holds the **exclusive address** of the
+application limit. Subtract `XIP_BASE` to get its size in bytes. Enforce
+the limit in the application, including when formatting storage. RP2040
+cannot write-protect the reserved sectors.
+
+On Pico 2 W, query the App partition as in
+[`bl_app_partition_get_info()`](common/bootloader/proginfo.c).
+Use `rom_flash_op` with runtime addresses for partition-aware writes.
+Raw `flash_range_erase` and `flash_range_program` calls bypass the
+partition table. See [the menu's flash operations](ui/swap_port.c).
+
+## Returning to the SD menu
+
+Check that the compatible bootloader and the correct root menu file are
+present. Save pending changes and sync storage first. If any step fails,
+keep the OS running. With the [bootloader helper](common/bootloader/proginfo.c)
+linked, these calls request the menu on the next watchdog reset.
+
+~~~c
+#include "proginfo.h"
+#include "hardware/watchdog.h"
+
+void open_sd_menu(void)
+{
+    bl_stage3_command(BOOT_SD, 0);
+    watchdog_reboot(0, 0, 0);
+    for (;;) {}
+}
+~~~
+
+The first call only sets a one-shot request. Leave the SD inserted through
+the restart. The next normal power-on starts the installed OS. Opening
+the menu does not save the volume. The backup happens when the user
+confirms a switch.
 
 ## Wire format
 
@@ -32,12 +75,6 @@ An unsigned, dense application UF2 ends with one additional 256-byte payload imm
 
 On Pico 1, treat the first 256 bytes and offsets 0x110 through 0x12b as zero for the code CRC. The resident owns those fields. Offsets are relative to the application, including on RP2350. The interval must start after the entire image including its declaration, be aligned to 4096 at both ends and end at or before 0x1fc000 or 0x3fe000 respectively. The helper accepts the standard ARM builds used here. Signed, sparse, multi-partition and encrypted images are outside its scope.
 
-The menu validates the descriptor, code, target and storage bounds. Copies are kept by UUID under UF2Loader, tied to the device and SD. A bad descriptor or expected backup stops the switch. A declaration gives no proof of authorship. Only install UF2 files from sources you trust. No-volume apps agree to leave other data alone. There is no hardware isolation between applications.
+The menu validates the descriptor, code, target and storage bounds. Copies are kept by UUID under UF2Loader, tied to the device and SD. The menu stops if a declaration is invalid or an expected backup is missing or damaged. A declaration gives no proof of authorship. Only install UF2 files from sources you trust. No-volume apps agree to leave other data alone. There is no hardware isolation between applications.
 
-Install a matching SD menu before using new declarations. Use a single UF2 per OS. No catalog or importer is needed. An installation without a declaration has no automatic backup. Save any data you want to keep before leaving it.
-
-## Switching and resuming
-
-Hold F1 at startup with the SD inserted. **Run** starts the installed OS. For a UF2 marked **Review**, press Enter to inspect the proposed switch. The menu copies the entire declared internal volume of the outgoing OS to the SD. The empty volume, if shown, belongs to the incoming OS. Cancel with Esc if you expected a restore. The offer expires after 30 seconds. An external OS without a declaration may lose its internal data on the next switch. Transitions involving one need a separate press of F2.
-
-If interrupted, return with the same SD. The menu selects the exact UF2 after checking its contents. Press Enter to review and use the indicated key to resume. Esc or a timeout returns to the menu and leaves the switch unfinished. If the file is missing or has changed, put the original build back in the applications folder on the card. A different build with the same name cannot resume a partial installation.
+Install a matching SD menu before using new declarations. Use a single UF2 per OS. No catalog or importer is needed. See [switching and recovery](README.md#switching-os) for the user workflow.
