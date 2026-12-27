@@ -56,6 +56,7 @@ static char status[35], heading[35], selected[35], page[1024];
 static char displayed[20], source[20];
 static unsigned file_hints;
 static int x,y,rows[24],bottom,seconds;
+static bool ram_hint,ram_write,ram_return,lights,help_title,help_sd,bios_source,missing_bios;
 static bool prompt,working,f4_seen,f4_info,menu_hint,basic,resuming,arrows;
 static bool title_cleared,title_drawn,removal_notice;
 void lcd_set_cursor(int col,int row) { x=col; y=row; }
@@ -85,14 +86,14 @@ void lcd_print_string_color(char *s,int fg,int bg) {
     if (!inserted && !strcmp(s,"SD card removed.")) removal_notice=true;
     if (y==286) { strcpy(status,s); status_time=now; }
     if (y==42 && x==22) { strcpy(heading,s); arrows=false; }
-    if (y==42 && !strcmp(s,"Up/Down")) {
+    if (y==42 && (!strcmp(s,"Up/Down") || !strcmp(s,"Haut/Bas"))) {
         assert(x>=22+(int)strlen(heading)*8+8);
         arrows=true;
     }
     if (x==24 && bg==LITEGRAY) strcpy(selected,s);
     if (!strcmp(s,"Mainboard BIOS (STM32)") || !strncmp(s,"BIOS de la carte",16)) f4_seen=true;
     if (!strcmp(s,"Keyboard and power control") || !strcmp(s,"Clavier et alimentation")) f4_info=true;
-    if (!strcmp(s,"Menu: hold F1 on startup with SD")) menu_hint=true;
+    if (!strcmp(s,"F1 Help   Hold F1 at boot with SD")) menu_hint=true;
     if (!strcmp(s,"Installed") || !strcmp(s,"SD version")) {
         assert(x==24 && y+12<=268 && fg==CYAN);
         strcpy(source,s);
@@ -114,6 +115,13 @@ void lcd_print_string_color(char *s,int fg,int bg) {
         page[0]=0;
         seconds=31;
     }
+    if (!strcmp(s,"Temporary run. No installation.")) ram_hint=true;
+    if (!strcmp(s,"Can write to flash and SD.")) ram_write=true;
+    if (!strcmp(s,"Restart to return to the OS.")) ram_return=true;
+    if (!strcmp(s,"Alt+Space  Keyboard light")) lights=true;
+    if (!strcmp(s,"Boot menu  Help")) help_title=true;
+    if (!strcmp(s,"French: SD:/UF2Loader/i18n.fr.txt")) help_sd=true;
+    if (!strcmp(s,"SD:/UF2Loader/STM32/UPDATE.PCR")) bios_source=true;
     if (!prompt) return;
     if (x>28 && y==32) {
         char expected_text[17];
@@ -287,6 +295,7 @@ FRESULT f_open(FIL *f,const TCHAR *path,BYTE mode) {
         return FR_OK;
     }
     assert(!strcmp(path,"/UF2Loader/STM32/UPDATE.PCR") && mode==FA_READ);
+    if (missing_bios) return FR_NO_FILE;
     read_bios=false;
     return FR_OK;
 }
@@ -332,7 +341,7 @@ FRESULT f_write(FIL *f,const void *p,UINT n,UINT *done) {
 FRESULT f_sync(FIL *f) { assert(reading==pref || reading==setting); return FR_OK; }
 bool os_bootable(void) { return bootable; }
 const char *bl_proginfo_filename(void) { return NULL; }
-static bool mismatch,deleted,show_names;
+static bool mismatch,deleted,show_names,ram_image;
 static const char *wanted;
 static unsigned probes;
 const char *os_menu_info(menu_info_t *info) {
@@ -350,6 +359,7 @@ const char *os_menu_info(menu_info_t *info) {
 }
 enum uf2_hint os_file_hint(const char *path,os_details_t *details) {
     file_hints++;
+    if (ram_image) return UF2_RAM;
     *details=(os_details_t){0};
     if (big_dir) {
         strcpy(details->description,"12345678901");
@@ -388,22 +398,24 @@ static void test_prompt(void) {
     push(PRESS_F2); push(PRESS_ENTER);
     assert(os_confirm(&p) && !count && working);
     assert(strstr(page,p.from) && strstr(page,p.to) && strstr(page,p.owner));
-    assert(strstr(page,"Owner: 12345678901234567890123\nCopy entire internal volume to SD"));
-    assert(strstr(page,"Restore internal data from SD") && !strstr(page,"copy #") && strstr(page,"Enter  Switch"));
+    assert(strstr(page,"RAM variables are not saved."));
+    assert(strstr(page,"A: internal disk    B: SD card") && strstr(page,"Includes files already saved."));
+    assert(strstr(page,"Owner: 12345678901234567890123\nConfirm to copy all A: to SD."));
+    assert(strstr(page,"Restore A: from this SD card.") && !strstr(page,"copy #") && strstr(page,"Enter  Switch"));
     p.owner=p.from;
     p.action=BLANK;
     p.target_name=p.to;
     push(ESCAPE);
     assert(!os_confirm(&p) && !strstr(page,"Owner: "));
-    assert(strstr(page,"This OS gets an empty volume.") && !strstr(page,"draft"));
+    assert(strstr(page,"This OS starts with A: empty.") && !strstr(page,"draft"));
     p.target_name="Other OS";
     p.to="Other OS 1.0";
     push(ESCAPE);
-    assert(!os_confirm(&p) && strstr(page,"Starting\nOther OS 1.0\nNo SD copy for this OS yet.\nEmpty volume for Other OS\n"));
+    assert(!os_confirm(&p) && strstr(page,"Starting\nOther OS 1.0\nNo SD copy for this OS yet.\nEmpty A: for Other OS\n"));
     p.recovery=true;
     push(ESCAPE);
-    assert(!os_confirm(&p) && strstr(page,"Entire internal volume on SD") && strstr(page,"Enter  Resume"));
-    assert(!strstr(page,"Cancel"));
+    assert(!os_confirm(&p) && strstr(page,"A: already copied to SD.") && strstr(page,"Enter  Resume"));
+    assert(!strstr(page,"Cancel") && !strstr(page,"Confirm to copy"));
     p.owner=NULL;
     p.action=NONE;
     push(0); push(HOLD_ENTER); push(ESCAPE);
@@ -413,7 +425,7 @@ static void test_prompt(void) {
     p.recovery=p.rollback=true;
     push(0x1b01);
     assert(!os_confirm(&p) && strstr(page,"Resume switch"));
-    assert(strstr(page,"Keep existing internal data") && strstr(page,"Older copy!"));
+    assert(strstr(page,"Keep files and settings on A:") && strstr(page,"Older copy!"));
     for (int flags=1;flags<=3;flags++) {
         p.outside=flags&1;
         p.returning=flags&2;
@@ -426,7 +438,7 @@ static void test_prompt(void) {
         assert(strstr(page,"F2  Resume") && strstr(page,"hold F1 on boot"));
         assert(strstr(page,p.from) && strstr(page,p.to));
         if (p.outside) assert(strstr(page,"No automatic backup on exit."));
-        else assert(strstr(page,"Empty volume for Other OS"));
+        else assert(strstr(page,"Empty A: for Other OS"));
         if (p.returning) assert(strstr(page,"No backup. Local data may be lost"));
         p.recovery=false;
         push(0); push(PRESS_F2);
@@ -469,9 +481,9 @@ static void test_menu(void) {
     text_directory_ui_init(NULL);
     text_directory_ui_set_final_callback(final_selection_callback);
     assert(!strcmp(selected,"[Current OS]"));
-    assert(arrows && !strcmp(status,"Enter  Run       F4  BIOS update"));
+    assert(arrows && !strcmp(status,"Enter  Run       F4  Check BIOS"));
     key(DOWN);
-    assert(!strcmp(selected,"Zulu #7.UF2") && !strcmp(status,"Enter  Review    F4  BIOS update"));
+    assert(!strcmp(selected,"Zulu #7.UF2") && !strcmp(status,"Enter  Review    F4  Check BIOS"));
     reordered=true;
     push(PRESS_ENTER); key(ESCAPE);
     assert(!strcmp(status,"Switch cancelled") && mounts==1 && switches==1 && !accepted);
@@ -481,7 +493,7 @@ static void test_menu(void) {
     key(0);
     assert(!strcmp(status,"Switch cancelled"));
     key(0);
-    assert(strstr(status,"F4  BIOS update"));
+    assert(strstr(status,"F4  Check BIOS"));
     push(PRESS_ENTER); key(ESCAPE);
     key(0xb501);
     assert(!strcmp(selected,"Another.uf2") && arrows && strstr(status,"Enter  Review"));
@@ -506,7 +518,7 @@ static void test_menu(void) {
     sleep_ms(65000); key(0);
     assert(!strcmp(status,"Flash verify failed. Retry UF2"));
     key(ESCAPE);
-    assert(!arrows && !strcmp(status,"Enter  Review    F4  BIOS update") && !strcmp(heading,"Verified: Zulu #7.UF2"));
+    assert(!arrows && !strcmp(status,"Enter  Review    F4  Check BIOS") && !strcmp(heading,"Verified: Zulu #7.UF2"));
     usb=true;
     key(PRESS_ENTER);
     assert(strstr(status,"Disconnect USB") && switches==before+1);
@@ -569,19 +581,47 @@ static void test_f4(void) {
     /* Preview cancellation stays in the same live list, without even an offer. */
     key(DOWN);
     push(PRESS_F4); push(0); key(ESCAPE);
-    assert(f4_seen && f4_info && !offers && !controller_recovery && !cancels && !restarts);
+    assert(bios_source && f4_seen && f4_info && !offers && !controller_recovery && !cancels && !restarts);
     assert(!strcmp(status,"Update cancelled") && !strcmp(selected,"Another.uf2"));
     now=status_time+1478000;
     key(0);
     assert(!strcmp(status,"Update cancelled"));
     key(0);
-    assert(strstr(status,"F4  BIOS update"));
+    assert(strstr(status,"F4  Check BIOS"));
     push(PRESS_F4); push(HOLD_ENTER); push(RELEASE_ENTER); key(ESCAPE);
     assert(!strcmp(status,"Update cancelled") && !controller_recovery && !restarts && !offers);
     push(PRESS_F4); push(PRESS_ENTER); push(0); key(ESCAPE);
     assert(!strcmp(status,"Update cancelled") && offers==1 && cancels==2 && restarts==1);
     key(DOWN);
     assert(!strcmp(selected,"Zulu #7.UF2") && arrows && strstr(status,"Enter  Review"));
+}
+
+static void test_help(void) {
+    unsigned before=switches;
+    ram_image=true;
+    lights=false;
+    text_directory_ui_init(NULL);
+    assert(lights);
+    key(DOWN);
+    assert(ram_hint && ram_write && ram_return && strstr(status,"Run RAM"));
+    char saved[35];
+    strcpy(saved,selected);
+    unsigned reads=file_hints;
+    int help[]={0x8101,'H'<<8|1,'?'<<8|1};
+    for (unsigned i=0;i<sizeof help/sizeof *help;i++) {
+        help_title=help_sd=bios_source=lights=false;
+        key(help[i]);
+        assert(help_title && help_sd && bios_source && lights);
+        key(PRESS_ENTER); key(PRESS_F4); key(DOWN);
+        key(i==1?0x8101:ESCAPE);
+        assert(!strcmp(saved,selected) && strstr(status,"Run RAM"));
+        assert(before==switches && file_hints==reads);
+    }
+    missing_bios=true;
+    key(PRESS_F4);
+    assert(!strcmp(status,"No UPDATE.PCR on SD. See F1 Help"));
+    missing_bios=ram_image=false;
+    puts("F1/H/?, inactive Enter and F4 in Help, restored selection, RAM limits, SD source and lights OK");
 }
 
 static void test_removal(void) {
@@ -602,7 +642,7 @@ static void test_removal(void) {
     push(PRESS_ENTER); key(DROP_CARD);
     assert(title_cleared && title_drawn && removal_notice);
     assert(!reinsert_at && inserted && accepted==before);
-    assert(!strcmp(selected,"[Current OS]") && strstr(status,"F4  BIOS update"));
+    assert(!strcmp(selected,"[Current OS]") && strstr(status,"F4  Check BIOS"));
 }
 
 static void test_language(void) {
@@ -623,16 +663,25 @@ static void test_language(void) {
     usb=false;
     key('l'<<8|1);
     assert(!strcmp(pref,"fr\n") && language_french() && saves==1 && !strcmp(before,selected));
-    assert(strstr(status,"Examiner"));
+    assert(strstr(status,"Examiner") && arrows);
+    help_title=bios_source=false;
+    key(0x8101);
+    assert(help_title && bios_source);
+    key(0x1b01);
+    assert(!strcmp(before,selected) && strstr(status,"Examiner"));
     key('l'<<8|2);
     key('l'<<8|3);
     assert(saves==1);
     f4_seen=f4_info=false;
     push(PRESS_F4); push(0); key(ESCAPE);
     assert(f4_seen && f4_info && !strcmp(status,"Mise \xe0 jour annul\xe9""e"));
+    missing_bios=true;
+    key(PRESS_F4);
+    assert(!strcmp(status,"SD sans UPDATE.PCR. Aide par F1"));
+    missing_bios=false;
     push(PRESS_ENTER); key(ESCAPE);
     assert(!strcmp(status,"Changement annul\xe9") && saves==1);
-    assert(strstr(page,"Restauration depuis la SD"));
+    assert(strstr(page,"A: sera restaur\xe9 depuis la SD."));
     text_directory_ui_init(NULL);
     assert(language_french() && !strcmp(selected,"[OS actuel]"));
     assert(!strcmp(tr("BIOS updated"),"BIOS mis \xe0 jour"));
@@ -641,9 +690,22 @@ static void test_language(void) {
     key('L'<<8|1);
     assert(language_french() && saves==1 && strstr(status,"Langue non"));
     deny_language_write=false;
-    char *bad[]={NULL,"", "PCMENU1 fr\nRun=Lancer\n",
-                 "PCMENU1 fr\nRun=x\nRun=y\nEND", "PCMENU1 fr\nx=\xc3\nEND",
-                 "PCMENU1 fr\nx=\x1b\nEND","PCMENU1 fr\nx=0123456789012345678901234567890123\nEND"};
+    /* A stale release, missing line, unknown key or too-wide field must
+     * not leave an English message inside a French confirmation. */
+    char stale[sizeof pack],bad_key[sizeof pack],too_long[sizeof pack],incomplete[sizeof pack];
+    strcpy(stale,pack);
+    stale[6]='1';
+    strcpy(bad_key,pack);
+    *strstr(bad_key,"Restore A: from this SD card.")='X';
+    strcpy(too_long,pack);
+    char *field=strstr(too_long,"KB=Ko");
+    memmove(field+6,field+5,strlen(field+5)+1);
+    field[5]='o';
+    strcpy(incomplete,pack);
+    strcpy(strstr(incomplete,"Check LCD brightness="),"END\n");
+    char *bad[]={NULL,"",stale,bad_key,too_long,incomplete,"PCMENU2 fr\nRun=Lancer\n",
+                 "PCMENU2 fr\nRun=x\nRun=y\nEND", "PCMENU2 fr\nx=\xc3\nEND",
+                 "PCMENU2 fr\nx=\x1b\nEND","PCMENU2 fr\nx=0123456789012345678901234567890123\nEND"};
     for (unsigned i=0;i<sizeof bad/sizeof bad[0];i++) {
         pack_source=bad[i];
         text_directory_ui_init(NULL);
@@ -682,6 +744,10 @@ static void test_lighting(void) {
     lcd=96; sleep_ms(200); lighting_poll(false);
     lcd=0; sleep_ms(1600); lighting_poll(false);
     assert(!lcd && lcd_writes==1 && !strcmp(setting,"096\n"));
+    unsigned before=switches;
+    key(PRESS_ENTER);
+    assert(lcd==96 && switches==before);
+    lcd=0;
     kbd=64;
     assert(!lighting_confirm() && lcd==96 && kbd==64 && lighting_confirm());
     lcd=0;
@@ -708,6 +774,7 @@ int main(void) {
     test_deadline();
     test_menu();
     test_f4();
+    test_help();
     test_removal();
     test_language();
     test_lighting();

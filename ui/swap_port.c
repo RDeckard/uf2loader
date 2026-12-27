@@ -167,42 +167,48 @@ bool os_confirm(const prompt_t *p) {
     }
     draw_rect_spi(20,20,299,299,BLACK);
     raw_line(32,CYAN,p->recovery?tr_fit("Resume switch",16):"Switch OS");
-    draw_rect_spi(28,55,291,55,WHITE);
-    /* Each name gets a full 33-column row. The previous OS and the
-     * owner of the volume being saved need not be the same. */
-    line(63,CYAN,p->returning?"Leaving external OS":"Leaving");
-    raw_line(79,WHITE,!strcmp(p->from,"Unidentified OS")?tr(p->from):p->from);
+    draw_rect_spi(28,50,291,50,WHITE);
+    if (p->owner || (!p->outside && p->action!=NONE))
+        line(56,WHITE,"A: internal disk    B: SD card");
+    /* Leave room for an owner independent of the OS display name.
+     * A pending switch already has a verified backup. */
+    line(70,CYAN,p->returning?"Leaving external OS":"Leaving");
+    raw_line(83,WHITE,!strcmp(p->from,"Unidentified OS")?tr(p->from):p->from);
     if (p->owner) {
         size_t n=strlen(p->owner);
         bool different=strncmp(p->from,p->owner,n) || (p->from[n] && p->from[n]!=' ');
+        int y=96;
         if (different) {
             snprintf(s,sizeof s,"%s: %.23s",tr_fit("Owner",8),p->owner);
-            raw_line(95,WHITE,s);
+            raw_line(y,WHITE,s);
+            y+=13;
         }
-        line(different?111:95,WHITE,p->recovery?"Entire internal volume on SD":
-                                                 "Copy entire internal volume to SD");
+        line(y,WHITE,p->recovery?"A: already copied to SD.":
+                                 "Confirm to copy all A: to SD.");
+        line(y+13,WHITE,"Includes files already saved.");
+        line(y+26,WHITE,"RAM variables are not saved.");
     } else if (p->returning)
-        line(95,YELLOW,"No backup. Local data may be lost");
-    else line(95,WHITE,"No internal data to save");
-    line(130,CYAN,p->outside?"Starting external UF2":"Starting");
-    raw_line(146,WHITE,p->to);
+        line(102,YELLOW,"No backup. Local data may be lost");
+    else line(102,WHITE,"No internal data to save");
+    line(150,CYAN,p->outside?"Starting external UF2":"Starting");
+    raw_line(163,WHITE,p->to);
     if (p->outside) {
-        line(162,YELLOW,"No automatic backup on exit.");
-        line(178,YELLOW,"Its internal data may be lost.");
+        line(176,YELLOW,"No automatic backup on exit.");
+        line(189,YELLOW,"Its internal data may be lost.");
     } else if (p->action==RESTORE) {
-        line(162,WHITE,"Restore internal data from SD");
+        line(176,WHITE,"Restore A: from this SD card.");
     } else if (p->action==BLANK) {
-        line(162,WHITE,"No SD copy for this OS yet.");
+        line(176,WHITE,"No SD copy for this OS yet.");
         if (p->target_name && strlen(p->target_name)<=16) {
-            snprintf(s,sizeof s,"%s %.16s",tr_fit("Empty volume for",16),p->target_name);
-            raw_line(178,WHITE,s);
-        } else line(178,WHITE,"This OS gets an empty volume.");
-    } else if (p->action==NONE) line(162,WHITE,"No internal storage.");
-    else line(162,WHITE,"Keep existing internal data.");
-    if (p->sparse) line(194,YELLOW,"Gaps in written sectors erased");
-    else if (p->rollback) line(194,YELLOW,"Older copy! Latest unavailable.");
-    line(209,WHITE,"Keep power and SD connected.");
-    line(225,WHITE,"Return: hold F1 on boot, same SD");
+            snprintf(s,sizeof s,"%s %.16s",tr_fit("Empty A: for",16),p->target_name);
+            raw_line(189,WHITE,s);
+        } else line(189,WHITE,"This OS starts with A: empty.");
+    } else if (p->action==NONE) line(176,WHITE,"No internal storage.");
+    else line(176,WHITE,"Keep files and settings on A:");
+    if (p->sparse) line(202,YELLOW,"Gaps in written sectors erased");
+    else if (p->rollback) line(202,YELLOW,"Older copy! Latest unavailable.");
+    line(216,WHITE,"Keep power and SD connected.");
+    line(230,WHITE,"Return: hold F1 on boot, same SD");
     draw_rect_spi(28,247,291,247,WHITE);
     if (p->recovery) line(260,CYAN,manual?"F2  Resume          Esc  Back":
                                          "Enter  Resume       Esc  Back");

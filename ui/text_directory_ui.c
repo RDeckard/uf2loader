@@ -91,12 +91,13 @@ typedef struct
 #define DESCRIPTION_X (FILE_NAME_X + 14 * CHAR_WIDTH)
 #define SHORT_NAME_CHARS ((DESCRIPTION_X - FILE_NAME_X) / CHAR_WIDTH - 1)
 #define LIST_Y (UI_Y + HEADER_TITLE_HEIGHT + PATH_HEADER_HEIGHT)
+#define HINT_Y 218
 #define STARTUP_HINT_Y 268
 #define ROW_HEIGHT (FONT_HEIGHT + ENTRY_PADDING)
 #define SCROLL_DELAY_MS 300
 _Static_assert(DESCRIPTION_X + (sizeof(((os_details_t *)0)->description) - 1) * CHAR_WIDTH <= FILE_SIZE_X,
                "OS description must fit before the file size");
-_Static_assert(LIST_Y + ITEMS_PER_PAGE * ROW_HEIGHT + 4 + FONT_HEIGHT <= STARTUP_HINT_Y,
+_Static_assert(LIST_Y + ITEMS_PER_PAGE * ROW_HEIGHT + 4 + FONT_HEIGHT <= HINT_Y,
                "Leave space for the version and startup hint");
 
 #if PICO_RP2040
@@ -116,7 +117,7 @@ static uint8_t update_required = 0;
 static char status_message[256] = "";                     // Status message
 static char resume_hint[UI_WIDTH / 8];
 static menu_info_t menu_info;
-static bool menu_ready;
+static bool menu_ready, help_open;
 static int pending_index;
 static bool same_name;
 static enum { STATUS_NORMAL, CANCELLED, STATUS_ERROR } status_kind;
@@ -158,18 +159,18 @@ static void format_file_size(off_t size, int type, char *buf, size_t buf_size)
   }
   else if (type == ENTRY_IS_DIR)
   {
-    snprintf(buf, buf_size, "DIR");
+    snprintf(buf, buf_size, "%s", tr_fit("DIR", 7));
   }
   else if (size >= 1024 * 1024)
   {
     double mb = size / (1024.0 * 1024.0);
-    snprintf(buf, buf_size, "%.1fMB", mb);
+    snprintf(buf, buf_size, "%.1f%s", mb, tr_fit("MB",2));
   }
   else
   {
     int kb = size / 1024;
     if (kb < 1) kb = 1;
-    snprintf(buf, buf_size, "%dKB", kb);
+    snprintf(buf, buf_size, "%d%s", kb, tr_fit("KB",2));
   }
 }
 
@@ -262,7 +263,6 @@ static void identify_entries(const char *path)
       else if (os_matches_pending(file)) {
         entry->hint=os_file_hint(file,&entry->details);
         selected_index=last_selected_index=pending_index=i;
-        snprintf(resume_hint,sizeof resume_hint,"Verified: %.24s",entry->name);
         return;
       }
     }
@@ -340,6 +340,7 @@ void text_directory_ui_update_path(void)
 #if ENABLE_STM32_UPDATE
   arrows=arrows && !recovery;
 #endif
+  const char *keys=tr_fit("Up/Down",8);
   int color = COLOR_FG;
   if (!sd_insert_state)
   {
@@ -355,13 +356,13 @@ void text_directory_ui_update_path(void)
   else
   {
     const char *prefix=tr_fit("Path: SD",12);
-    int available=(arrows?26:34)-(int)strlen(prefix);
+    int available=34-(int)strlen(prefix)-(arrows?(int)strlen(keys)+1:0);
     snprintf(path_header,sizeof path_header,"%s%.*s",prefix,available,current_path);
   }
   int y = UI_Y + HEADER_TITLE_HEIGHT;
   draw_rect_spi(UI_X, y, UI_X + UI_WIDTH - 1, y + PATH_HEADER_HEIGHT - 1, COLOR_BG);
   draw_text(UI_X + 2, y + 2, path_header, color, COLOR_BG);
-  if (arrows) draw_text(UI_X + UI_WIDTH - 60, y + 2, "Up/Down", COLOR_FG, COLOR_BG);
+  if (arrows) draw_text(UI_X + UI_WIDTH - 4 - CHAR_WIDTH * strlen(keys), y + 2, keys, COLOR_FG, COLOR_BG);
   draw_line_spi(UI_X, y + PATH_HEADER_HEIGHT - 2, UI_X + UI_WIDTH - 1, y + PATH_HEADER_HEIGHT - 2,
                 COLOR_FG);
 }
@@ -479,6 +480,59 @@ static void ui_clear_directory_list(void)
   if (entry_count) ui_update_selected_entry();
 }
 
+/* Reserve these rows even with a full folder. A RAM image is only a
+ * hint at this point, and the launched program has full hardware access. */
+static void draw_hint(int y, int color, const char *english)
+{
+  draw_text(FILE_NAME_X, y, tr(english), color, COLOR_BG);
+}
+
+static void ui_draw_hints(void)
+{
+  draw_rect_spi(UI_X, HINT_Y, UI_X + UI_WIDTH - 1, STARTUP_HINT_Y - 1, COLOR_BG);
+  if (!entry_count || menu_info.wanted[0] || recovery) return;
+  const dir_entry_t *item=&entries[selected_index];
+  if (item->type==ENTRY_IS_FILE && item->hint==UF2_RAM)
+  {
+    draw_hint(HINT_Y, CYAN, "Temporary run. No installation.");
+    draw_hint(HINT_Y+16, YELLOW, "Can write to flash and SD.");
+    draw_hint(HINT_Y+32, WHITE, os_bootable() ? "Restart to return to the OS." :
+                                               "Restart with F1 for the menu.");
+    return;
+  }
+  if (item->type==ENTRY_IS_LAST_APP)
+    draw_hint(HINT_Y, WHITE, "Start installed OS. No update.");
+  else if (item->type==ENTRY_IS_FILE && item->hint==UF2_RUN)
+    draw_hint(HINT_Y, WHITE, "Same OS. Check file, then run.");
+  else if (item->type==ENTRY_IS_FILE && item->hint==UF2_REVIEW)
+    draw_hint(HINT_Y, WHITE, "Review first. Esc cancels.");
+  draw_hint(HINT_Y+16, WHITE, "Alt+, dim         Alt+. brighten");
+  draw_hint(HINT_Y+32, WHITE, "Alt+Space  Keyboard light");
+}
+
+static void ui_draw_help(void)
+{
+  draw_filled_rect(UI_X, UI_Y, UI_WIDTH, UI_HEIGHT, COLOR_BG);
+  draw_text(FILE_NAME_X, 26, "Boot menu  Help", CYAN, COLOR_BG);
+  draw_hint(46, WHITE, "Hold F1 at startup with the SD.");
+  draw_hint(62, WHITE, "[Run] starts the installed OS.");
+  draw_hint(78, WHITE, "Choose an SD file to update.");
+  draw_hint(100, CYAN, "Switching OS");
+  draw_hint(116, WHITE, "Save your files before leaving.");
+  draw_hint(132, WHITE, "A: internal disk    B: SD card");
+  draw_hint(148, WHITE, "Restore A: with the same SD.");
+  draw_hint(170, CYAN, "F4  Check BIOS before updating");
+  draw_hint(186, WHITE, "Copy new versions from a PC.");
+  draw_text(FILE_NAME_X, 202, "SD:" IMAGE_PATH, WHITE, COLOR_BG);
+  draw_hint(224, CYAN, "Alt+, dim         Alt+. brighten");
+  draw_hint(240, WHITE, "Alt+Space  Keyboard light");
+  if (language_available())
+    draw_hint(260, WHITE, "L  Change language in Boot menu");
+  else
+    draw_text(FILE_NAME_X, 260, "French: SD:" LANGUAGE_PACK, WHITE, COLOR_BG);
+  draw_hint(282, CYAN, "Esc  Back");
+}
+
 // Draw the directory list
 static void ui_draw_directory_list(void)
 {
@@ -494,6 +548,8 @@ static void ui_draw_directory_list(void)
     last_selected_index = selected_index;
     update_required = 1;
   }
+  if (update_required && !recovery)
+    draw_hint(STARTUP_HINT_Y, CYAN, "F1 Help   Hold F1 at boot with SD");
   if (!entry_count) return;
   last_scrolling = ui_millis();
   if (update_required)
@@ -504,9 +560,9 @@ static void ui_draw_directory_list(void)
       // Draw the entry using the helper function
       if (i != selected_index) ui_draw_directory_entry(i);
     }
-    draw_text(UI_X+2,STARTUP_HINT_Y,tr("Menu: hold F1 on startup with SD"),CYAN,BLACK);
   }
   ui_update_selected_entry();
+  ui_draw_hints();
   ui_draw_version();
   update_required = 0;
 }
@@ -560,7 +616,7 @@ static void ui_set_default_status()
     text_directory_ui_set_status("Recovery   F4  BIOS update");
     return;
   }
-#define BIOS_HINT tr_fit("F4  BIOS update",15)
+#define BIOS_HINT tr_fit("F4  Check BIOS",15)
 #else
 #define BIOS_HINT ""
 #endif
@@ -648,7 +704,12 @@ void leave_dir(void)
 void text_directory_ui_check_controller(void)
 {
   recovery = controller_in_recovery();
-  if (recovery) text_directory_ui_update_path();
+  if (recovery)
+  {
+    update_required=1;
+    text_directory_ui_update_path();
+    ui_draw_directory_list();
+  }
   ui_set_default_status();
 }
 #endif
@@ -658,6 +719,19 @@ void process_key_event()
 {
   int key = keypad_get_key();
   if (!recovery) lighting_poll(key==KEY_ENTER || key==KEY_F4);
+  /* Keep polling hot-plug and USB in the main loop. Dismissing Help
+   * never forwards a pending Enter to the selected file. */
+  if (help_open)
+  {
+    if (key==KEY_ESC || key==0x1b || key==KEY_F1 || key==KEY_BACKSPACE)
+    {
+      help_open=false;
+      status_message[0]=0;
+      update_required=1;
+      ui_refresh();
+    }
+    return;
+  }
   if ((key > 0 && status_kind != STATUS_NORMAL) ||
       (status_kind == CANCELLED && ui_millis() - cancelled_at >= 1500u))
   {
@@ -687,6 +761,16 @@ void process_key_event()
 #endif
   switch (key)
   {
+    case KEY_F1:
+    case 'h':
+    case 'H':
+    case '?':
+      if (sd_insert_state)
+      {
+        help_open=true;
+        ui_draw_help();
+      }
+      break;
     case 'l':
     case 'L':
       if (!language_available() || !sd_insert_state || !os_online()) break;
@@ -710,6 +794,9 @@ void process_key_event()
       move_selection(1);
       break;
     case KEY_ENTER:
+      /* Run and Run RAM can bypass the installation prompt. In the
+       * dark, consume this press so the user can read the action. */
+      if (!lighting_confirm()) return;
       if (menu_info.wanted[0] && pending_index<0) {
         ui_set_default_status();
         return;
@@ -757,6 +844,7 @@ void text_directory_ui_set_final_callback(final_selection_callback_t callback)
 // Public API: Initialize the UI
 void text_directory_ui_init(const char *selection)
 {
+  help_open=false;
   update_required = 1;
   draw_filled_rect(UI_X, UI_Y, UI_WIDTH, UI_HEIGHT, COLOR_BG);
   if (!selection) strlcpy(current_path, FW_PATH, sizeof(current_path));
@@ -851,6 +939,7 @@ void ui_sd_remount()
 
 void ui_sd_removed()
 {
+  help_open=false;
   fs_deinit();
 
   // The card may have been removed while the confirmation occupied the screen.
@@ -875,6 +964,12 @@ void ui_sd_removed()
 #if ENABLE_USB
 void ui_usb_mount()
 {
+  if (help_open)
+  {
+    help_open=false;
+    ui_draw_title();
+    text_directory_ui_update_path();
+  }
   fs_deinit();
 
   text_directory_ui_set_status("USB is connected");
@@ -898,9 +993,11 @@ void text_directory_ui_run(void)
 {
   if (sd_card_inserted()) process_key_event();
 
-  ui_scroll_selected_entry();
-
-  ui_bat_update();
+  if (!help_open)
+  {
+    ui_scroll_selected_entry();
+    ui_bat_update();
+  }
 
   // Check for SD card removal during runtime
   if (!sd_card_inserted())

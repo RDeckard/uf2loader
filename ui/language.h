@@ -1,6 +1,8 @@
 #pragma once
 #include <stdbool.h>
 
+#define LANGUAGE_PACK "/UF2Loader/i18n.fr.txt"
+
 void language_load(void);
 bool language_available(void);
 bool language_french(void);

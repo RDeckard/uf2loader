@@ -11,8 +11,6 @@
 #include "update.h"
 #include "menu_core.h"
 
-#define IMAGE_PATH "/UF2Loader/STM32/UPDATE.PCR"
-#define RESCUE_PATH "/UF2Loader/STM32/RESCUE.PCR"
 static bool recovery_page, rescue_file;
 static struct { int version, features, capacity, reason, error, trial, power; } diag;
 #define IO_LIMIT_US 80000u
@@ -58,10 +56,14 @@ bool controller_in_recovery(void)
 {
   return info(PROBE_REG)==RESCUE_PROBE;
 }
-static void line(int y, int color, const char *s)
+static void raw_line(int y, int color, const char *s)
 {
   lcd_set_cursor(28,y);
-  lcd_print_string_color((char *)tr(s),color,BLACK);
+  lcd_print_string_color((char *)s,color,BLACK);
+}
+static void line(int y, int color, const char *s)
+{
+  raw_line(y,color,tr(s));
 }
 static void version(int y,const char *label, unsigned v)
 {
@@ -70,7 +72,7 @@ static void version(int y,const char *label, unsigned v)
   label=tr_fit(label,width);
   if (!v) snprintf(s,sizeof s,"%-*s    %s",width,label,tr_fit("Unavailable",18));
   else snprintf(s,sizeof s,"%-*s    %u.%u RD%u",width,label,v>>12,(v>>8)&15,v&255);
-  line(y,WHITE,s);
+  raw_line(y,WHITE,s);
 }
 /* The legacy resident returns zero for unknown selectors. Require the
  * register echo before using an optional diagnostic. */
@@ -126,7 +128,7 @@ static void recovery_info(void)
     return;
   }
   snprintf(s,sizeof s,"%s v%d    %d KiB",tr_fit("Resident",12),diag.version,diag.capacity);
-  line(126,CYAN,s);
+  raw_line(126,CYAN,s);
   const char *why=diag.reason==3 ? "BIOS startup not confirmed" :
                   diag.reason==2 ? "No valid BIOS installed" :
                   diag.reason==1 ? "Manual recovery" : "BIOS maintenance";
@@ -139,7 +141,7 @@ static void recovery_info(void)
   else if (diag.trial==0) line(167,WHITE,"Startup check unavailable");
   if (diag.power>=0 && diag.power<=100) {
     snprintf(s,sizeof s,"%s %d%%",tr_fit("Battery",20),diag.power);
-    line(194,WHITE,s);
+    raw_line(194,WHITE,s);
   } else if (diag.power==254) line(194,WHITE,"USB power only");
   else line(194,YELLOW,"Battery unknown. Connect USB-C");
   line(218,WHITE,diag.power==255?"Hold Enter for 2 seconds.":"Keep power connected.");
@@ -147,24 +149,28 @@ static void recovery_info(void)
 static void page(int installed_version, bool preview, bool live)
 {
   draw_rect_spi(20,20,299,299,BLACK);
-  line(32,CYAN,"Mainboard BIOS (STM32)");
-  draw_rect_spi(28,55,291,55,WHITE);
-  version(78, "Current",installed_version);
-  version(102,selected_copy>=0?"Previous":rescue_file?"Rescue":"Available",get16(ui.cache+6));
+  line(28,CYAN,"Mainboard BIOS (STM32)");
+  if (!recovery_page) line(44,WHITE,"Keyboard and power control");
+  draw_rect_spi(28,60,291,60,WHITE);
+  version(68,"Current",installed_version);
+  version(84,selected_copy>=0?"Previous":rescue_file?"Rescue":"Available",get16(ui.cache+6));
+  char source[34];
+  const char *path=selected_copy>=0 ? paths[selected_copy] : rescue_file ? RESCUE_PATH : IMAGE_PATH;
+  snprintf(source,sizeof source,"SD:%s",path);
+  raw_line(106,CYAN,source);
+  if (!recovery_page) line(124,WHITE,"Copy new versions from a PC.");
   if (live) {
-    line(132,CYAN,"Keyboard and power control");
     line(169,YELLOW,"Keep power connected.");
   } else if (preview) {
-    line(130,CYAN,"Keyboard and power control");
     line(166,WHITE,"Next: confirm the update.");
     line(187,WHITE,"The display will brighten.");
     line(208,WHITE,"Keep power connected.");
   } else if (recovery_page) {
     recovery_info();
   } else {
-    line(127,YELLOW,"Keep power connected.");
-    line(149,WHITE,"The PicoCalc will restart.");
-    line(173,CYAN,"Release, then press Enter.");
+    line(143,YELLOW,"Keep power connected.");
+    line(160,WHITE,"The PicoCalc will restart.");
+    line(177,CYAN,"Release, then press Enter.");
     if (installed_version) line(194,WHITE,"Esc cancels and restarts.");
   }
   draw_rect_spi(28,252,291,252,WHITE);
@@ -184,7 +190,7 @@ static void progress(unsigned percent)
 {
   char msg[34];
   snprintf(msg,sizeof msg,"%-23s%3u%%",tr_fit("Writing BIOS",22),percent);
-  line(198,WHITE,msg);
+  raw_line(198,WHITE,msg);
   if (percent) draw_rect_spi(28,225,27+264*percent/100,232,CYAN);
 }
 
@@ -201,7 +207,7 @@ static const char *read_image(bool compare)
     rescue_file=false;
     r=f_open(&file,IMAGE_PATH,FA_READ);
   }
-  if (r==FR_NO_FILE || r==FR_NO_PATH) return "BIOS update file missing";
+  if (r==FR_NO_FILE || r==FR_NO_PATH) return recovery_page ? "BIOS update file missing" : "No UPDATE.PCR on SD. See F1 Help";
   if (r!=FR_OK) return "Cannot read BIOS update";
   const char *error=NULL;
   unsigned offset=0;
@@ -267,7 +273,7 @@ static const char *confirm(bool live)
         snprintf(text,sizeof text,"%s %2u s",tr_fit("Back to menu in",24),remaining);
         int y=recovery_page?235:213;
         draw_rect_spi(28,y-1,275,y+12,BLACK);
-        line(y,WHITE,text);
+        raw_line(y,WHITE,text);
         shown=remaining;
       }
     }

@@ -2,7 +2,8 @@
 
 **Hold F1 while powering on** with the SD card inserted. Use Up and Down to
 select an entry, then press Enter. Power on without holding a key to start the
-installed OS, even without the card. For a new device, see [Installation](#installation).
+installed OS, even without the card. **F1** in the menu opens **Help**.
+**Esc** returns to the same selection. For a new device, see [Installation](#installation).
 
 | Menu action | What happens when you press Enter |
 | --- | --- |
@@ -16,25 +17,33 @@ row with **Installed** on the bracketed row. **Unknown** means that the
 version is unavailable. Replacing a file on the card leaves the installed OS
 unchanged until you switch.
 
-| Select the OS file | Check which data will be saved and restored |
+| Select the OS file (earlier simulation) | Review the switch (earlier simulation) |
 | --- | --- |
 | ![PicoLua selected in the boot menu](img/boot-menu.png) | ![Review before switching from PicoMite to PicoLua](img/switch-os.png) |
 
 The menu remembers its last visible LCD level on the card. Use **Alt+,**
 to dim and **Alt+.** to brighten. With a compatible BIOS you can dim to
-zero. Restarting restores a visible level and turns the keyboard light off.
+zero. **Alt+Space** cycles the keyboard light independently. Restarting
+restores a visible display and turns the keyboard light off. If the screen
+is dark in the boot menu, the first Enter lights it so you can check your
+selection.
 
 For **Run RAM**, use a trusted SDK `no_flash` UF2 built for your board.
 The menu checks the image before asking the resident to load it from SD.
 Launching it leaves the OS and backups alone. The program itself can still
-write to storage.
+write to flash and the SD card. To leave a tool that does not restart
+itself, finish any writes, then restart the PicoCalc. Hold **F1** during
+startup to return to the menu instead of the installed OS.
 
 ### Menu language
 
 For French, copy [i18n.fr.txt](translations/i18n.fr.txt) to
 `/UF2Loader/i18n.fr.txt` on the SD card. Press **L** in the boot menu.
 **L FR** switches to French and **L EN** to English. The menu remembers
-your choice on that card. English works without a translation file.
+your choice on that card. Update the menu and the language file together.
+If the file is absent, incomplete or incompatible, the whole menu uses
+built-in English and keeps your saved choice. OS names and descriptions
+come from the UF2. Menu titles and key names stay in English.
 
 On a first install or a switch to another OS, a [participating OS](PCVOL1.md#optional-language-hint)
 can use the menu language until you choose one in that OS. **Run** and
@@ -43,10 +52,13 @@ updates of the same OS keep its settings.
 ## Switching OS
 
 Save your work in the current OS first. Check **Leaving** and **Starting** on
-the review screen. Press Esc to cancel, or wait 30 seconds.
+the review screen. **A:** means the OS’s internal storage and **B:** means
+the SD card. An OS can use other names. Press Esc to cancel, or wait 30 seconds.
 
 - **Leaving** shows whether the menu can copy the entire internal volume to
-  the SD card. This includes only data the OS has already written there.
+  the SD card. The copy starts after confirmation, before installation.
+  It includes files already saved to **A:**. Variables in RAM are lost.
+  Files on **B:** stay on the card. Use the same card when switching back.
 - **Starting** shows whether the selected OS will keep its internal data,
   restore a copy from this card or start with an empty volume. If you expected
   a restore and see an empty volume, cancel and check the card.
@@ -116,8 +128,10 @@ loads a menu from the SD card. Use the files for your board from the same
   loader on the STM32 controller. Installing UF2 Loader on the Pico does
   not install it. Read the [BIOS guide](https://github.com/RDeckard/PicoCalc/tree/master/Code/picocalc_keyboard)
   before proceeding. Use battery power or the motherboard USB-C supply, disconnect the Pico USB cable and press F4
-  in the SD menu to check `UF2Loader/STM32/UPDATE.PCR`. Check the versions
-  before confirming.
+  in the SD menu to check `UF2Loader/STM32/UPDATE.PCR`. If the file is
+  missing, use a computer to copy the compatible update to that exact path
+  on the SD card. Compare the current and available versions before
+  confirming. F4 alone never installs the update.
 
 ## Compilation
 

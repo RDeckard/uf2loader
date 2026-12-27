@@ -9,7 +9,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define ITEMS_PER_PAGE 14
+#define ITEMS_PER_PAGE 10
 #define FONT_HEIGHT 12
 #define ENTRY_PADDING 2
 #define BAT_UPDATE_MS 60000

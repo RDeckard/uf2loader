@@ -5,29 +5,43 @@
 #include <string.h>
 #include <stdint.h>
 
-#define PACK "/UF2Loader/i18n.fr.txt"
 #define PREF "/UF2Loader/LANG.TXT"
-static bool french;
-static char text[11264];
-static struct { uint16_t key, value; } rows[224];
-static unsigned count;
+static bool french, available;
+static char text[12288];
 
-static const char *lookup(const char *key)
+/* Accept the whole pack or use English throughout. Validate even the
+ * fields that only appear during recovery before making L available. */
+static const struct { const char *english; uint8_t columns; } catalog[] = {
+#include "catalog.inc"
+};
+enum { MESSAGES=sizeof catalog/sizeof catalog[0] };
+static uint16_t offsets[MESSAGES];
+
+static unsigned find_message(const char *key)
 {
-    for (unsigned i=0;i<count;i++)
-        if (!strcmp(text+rows[i].key,key)) return text+rows[i].value;
-    return NULL;
+    unsigned lo=0, hi=MESSAGES;
+    while (lo<hi) {
+        unsigned i=(lo+hi)/2;
+        int order=strcmp(key,catalog[i].english);
+        if (!order) return i;
+        if (order<0) hi=i;
+        else lo=i+1;
+    }
+    return MESSAGES;
 }
 
 const char *tr_fit(const char *english, unsigned columns)
 {
-    const char *s=french ? lookup(english) : NULL;
-    return s && strlen(s)<=columns ? s : english;
+    if (!french) return english;
+    unsigned i=find_message(english);
+    if (i==MESSAGES) return english; /* formatted text */
+    const char *s=text+offsets[i];
+    return strlen(s)<=columns ? s : english;
 }
 
 /* Exactly one display cell per letter. Reject unprintable text, unsupported
  * glyphs and malformed UTF-8. Translations are data, never printf formats. */
-static bool decode(char *s)
+static bool decode(char *s, unsigned columns)
 {
     const unsigned char *src=(const unsigned char *)s;
     unsigned n=0;
@@ -43,7 +57,7 @@ static bool decode(char *s)
             default: return false;
             }
         } else if (c<32 || c>126) return false;
-        if (n==33) return false;
+        if (n==columns) return false;
         s[n++]=(char)c;
     }
     s[n]=0;
@@ -52,6 +66,8 @@ static bool decode(char *s)
 
 static bool parse(void)
 {
+    memset(offsets,0,sizeof offsets);
+    unsigned count=0;
     char *p=text;
     bool header=true;
     while (*p) {
@@ -62,18 +78,18 @@ static bool parse(void)
         size_t n=strlen(line);
         if (n && line[n-1]=='\r') line[--n]=0;
         if (header) {
-            if (strcmp(line,"PCMENU1 fr")) return false;
+            if (strcmp(line,"PCMENU2 fr")) return false;
             header=false;
             continue;
         }
-        if (!strcmp(line,"END")) return !*p && count>0;
+        if (!strcmp(line,"END")) return !*p && count==MESSAGES;
         char *v=strchr(line,'=');
-        if (!v || v==line || count>=sizeof rows/sizeof rows[0]) return false;
+        if (!v || v==line) return false;
         *v++=0;
-        for (const char *k=line;*k;k++) if (*k<32 || *k>126) return false;
-        if (lookup(line) || !decode(v)) return false;
-        rows[count].key=line-text;
-        rows[count++].value=v-text;
+        unsigned i=find_message(line);
+        if (i==MESSAGES || offsets[i] || !decode(v,catalog[i].columns)) return false;
+        offsets[i]=v-text;
+        count++;
     }
     return false;
 }
@@ -92,22 +108,19 @@ static bool read_file(const char *name,char *dst,UINT capacity)
 
 void language_load(void)
 {
-    count=0;
     french=false;
-    if (!read_file(PACK,text,sizeof text) || !parse()) {
-        count=0;
-        return;
-    }
+    available=read_file(LANGUAGE_PACK,text,sizeof text) && parse();
+    if (!available) return;
     char setting[5];
     french=read_file(PREF,setting,sizeof setting) && !strcmp(setting,"fr\n");
 }
 
-bool language_available(void) { return count>0; }
+bool language_available(void) { return available; }
 bool language_french(void) { return french; }
 
 bool language_toggle(void)
 {
-    if (!count) return false;
+    if (!available) return false;
     const char *value=french ? "en\n" : "fr\n";
     FIL file;
     if (f_open(&file,PREF,FA_WRITE|FA_CREATE_ALWAYS)!=FR_OK) return false;

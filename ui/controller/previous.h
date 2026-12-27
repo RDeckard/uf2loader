@@ -1,7 +1,6 @@
 /* A .BAK is a complete, unmodified PCR followed by a 12-byte record.
  * Two independent files, no FAT rename or assumption of atomic writes.
  * A torn or empty candidate cannot win on its sequence number alone. */
-#define BIOS_DIR "/UF2Loader/STM32/"
 static const char *const paths[2]={BIOS_DIR "BIOS-A.BAK",BIOS_DIR "BIOS-B.BAK"};
 enum { TAIL=12, RECORD=0x314b4250 };
 static uint8_t prior[HEADER+SLOT+TAIL];

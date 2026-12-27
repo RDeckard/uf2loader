@@ -12,6 +12,8 @@ typedef enum {
     KEY_ARROW_RIGHT = 0xB7,
     KEY_ARROW_DOWN = 0xB6,
     KEY_BACKSPACE = 0x08,
+    KEY_ESC = 0xB1,
+    KEY_F1 = 0x81,
     KEY_F4 = 0x84,
     KEY_ENTER = 0x0A,
 } lv_key_t;
